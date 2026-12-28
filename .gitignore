@@ -1,0 +1,25 @@
+# Build directory & compiled artifacts
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.dump
+*.pack
+*.a
+*.so
+*.dll
+*.exe
+
+# Python & uv virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+tools/.venv/
+
+# OS & editor temporary files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
