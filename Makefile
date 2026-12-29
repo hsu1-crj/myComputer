@@ -1,4 +1,4 @@
-# MyComputer Top-Level Makefile (M0: Toolchain & Skeleton Verification)
+# MyComputer Top-Level Makefile (M0 + M1)
 
 HOST_CC       := clang
 GUEST_CC      := clang
@@ -13,6 +13,10 @@ LDFLAGS_USER  := -fuse-ld=lld -nostdlib -T guest/common/link_user.ld
 BUILD_DIR     := build
 COMMON_HDRS   := $(sort $(wildcard common/*.h))
 
+EMU_BIN       := $(BUILD_DIR)/mycomputer
+EMU_SRCS      := emu/bus.c emu/cpu.c emu/loader.c emu/main.c
+EMU_HDRS      := emu/bus.h emu/cpu.h emu/loader.h
+
 KERN_SMOKE_ELF  := $(BUILD_DIR)/m0_kernel_smoke.elf
 USER_SMOKE_ELF  := $(BUILD_DIR)/m0_user_smoke.elf
 M0_ELFS         := $(KERN_SMOKE_ELF) $(USER_SMOKE_ELF)
@@ -20,12 +24,22 @@ M0_ELFS         := $(KERN_SMOKE_ELF) $(USER_SMOKE_ELF)
 KERN_SMOKE_OBJS := $(BUILD_DIR)/start_kernel.o $(BUILD_DIR)/m0_kernel_smoke.o
 USER_SMOKE_OBJS := $(BUILD_DIR)/crt0_user.o $(BUILD_DIR)/m0_user_smoke.o
 
-.PHONY: all dump check-headers check-m0 clean
+M1_DEMO_ELF     := $(BUILD_DIR)/m1_demo.elf
+M1_DEMO_OBJS    := $(BUILD_DIR)/start_kernel.o \
+                   $(BUILD_DIR)/string.o \
+                   $(BUILD_DIR)/printf.o \
+                   $(BUILD_DIR)/putchar_uart.o \
+                   $(BUILD_DIR)/m1_demo.o
 
-all: $(M0_ELFS)
+.PHONY: all dump check-headers check-m0 check-m1 test clean
+
+all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
+
+$(EMU_BIN): $(EMU_SRCS) $(EMU_HDRS) $(COMMON_HDRS) | $(BUILD_DIR)
+	$(HOST_CC) $(CFLAGS_HOST) -O2 $(EMU_SRCS) -o $@
 
 $(BUILD_DIR)/start_kernel.o: guest/common/start_kernel.S $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -c $< -o $@
@@ -39,11 +53,26 @@ $(BUILD_DIR)/crt0_user.o: guest/common/crt0_user.S $(COMMON_HDRS) | $(BUILD_DIR)
 $(BUILD_DIR)/m0_user_smoke.o: guest/isa-tests/m0_user_smoke.c $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -c $< -o $@
 
+$(BUILD_DIR)/string.o: guest/common/string.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
+$(BUILD_DIR)/printf.o: guest/common/printf.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
+$(BUILD_DIR)/putchar_uart.o: guest/os/putchar_uart.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
+$(BUILD_DIR)/m1_demo.o: guest/isa-tests/m1_demo.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
 $(KERN_SMOKE_ELF): $(KERN_SMOKE_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(KERN_SMOKE_OBJS) -o $@
 
 $(USER_SMOKE_ELF): $(USER_SMOKE_OBJS) guest/common/link_user.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_USER) $(USER_SMOKE_OBJS) -o $@
+
+$(M1_DEMO_ELF): $(M1_DEMO_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M1_DEMO_OBJS) -o $@
 
 dump: $(M0_ELFS)
 	$(OBJDUMP) -d $(KERN_SMOKE_ELF)
@@ -119,6 +148,11 @@ check-m0: check-headers $(M0_ELFS)
 	check_elf "$(KERN_SMOKE_ELF)" "0x80000000"; \
 	check_elf "$(USER_SMOKE_ELF)" "0x80400000"; \
 	echo "[check-m0] All M0 acceptance checks PASSED."
+
+check-m1: $(EMU_BIN) $(KERN_SMOKE_ELF) $(M1_DEMO_ELF)
+	./scripts/regress/run_m1.sh
+
+test: check-m0 check-m1
 
 clean:
 	rm -rf $(BUILD_DIR)
