@@ -1,4 +1,4 @@
-# MyComputer Top-Level Makefile (M0 + M1)
+# MyComputer Top-Level Makefile (M0 + M1 + M2)
 
 HOST_CC       := clang
 GUEST_CC      := clang
@@ -14,8 +14,22 @@ BUILD_DIR     := build
 COMMON_HDRS   := $(sort $(wildcard common/*.h))
 
 EMU_BIN       := $(BUILD_DIR)/mycomputer
-EMU_SRCS      := emu/bus.c emu/cpu.c emu/loader.c emu/main.c
-EMU_HDRS      := emu/bus.h emu/cpu.h emu/loader.h
+EMU_SRCS      := emu/bus.c emu/cpu.c emu/dev_sdl.c emu/loader.c emu/main.c
+EMU_HDRS      := emu/bus.h emu/cpu.h emu/dev_sdl.h emu/loader.h
+
+# SDL2: default build uses real SDL2 via pkg-config. `make EMU_NO_SDL=1` builds a
+# window-less emulator (-DMYCOMPUTER_NO_SDL) for hosts without SDL2-devel.
+EMU_NO_SDL    ?= 0
+EMU_FLAGS_STAMP := $(BUILD_DIR)/.emu_flags
+ifeq ($(EMU_NO_SDL),1)
+SDL_CFLAGS    := -DMYCOMPUTER_NO_SDL
+SDL_LIBS      :=
+SDL_MODE      := nosdl
+else
+SDL_CFLAGS    := $(shell pkg-config --cflags sdl2 2>/dev/null)
+SDL_LIBS      := $(shell pkg-config --libs sdl2 2>/dev/null)
+SDL_MODE      := sdl2
+endif
 
 KERN_SMOKE_ELF  := $(BUILD_DIR)/m0_kernel_smoke.elf
 USER_SMOKE_ELF  := $(BUILD_DIR)/m0_user_smoke.elf
@@ -31,15 +45,36 @@ M1_DEMO_OBJS    := $(BUILD_DIR)/start_kernel.o \
                    $(BUILD_DIR)/putchar_uart.o \
                    $(BUILD_DIR)/m1_demo.o
 
-.PHONY: all dump check-headers check-m0 check-m1 test clean
+M2_DEMO_ELF     := $(BUILD_DIR)/m2_demo.elf
+M2_BENCH_ELF    := $(BUILD_DIR)/m2_bench.elf
+M2_COMMON_OBJS  := $(BUILD_DIR)/start_kernel.o \
+                   $(BUILD_DIR)/string.o \
+                   $(BUILD_DIR)/printf.o \
+                   $(BUILD_DIR)/putchar_uart.o \
+                   $(BUILD_DIR)/gfx.o
+M2_DEMO_OBJS    := $(M2_COMMON_OBJS) $(BUILD_DIR)/m2_demo.o
+M2_BENCH_OBJS   := $(M2_COMMON_OBJS) $(BUILD_DIR)/m2_bench.o
+M2_ELFS         := $(M2_DEMO_ELF) $(M2_BENCH_ELF)
 
-all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF)
+.PHONY: all dump check-headers check-m0 check-m1 check-m2 run-m2 bench-m2 test clean FORCE
+
+all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF) $(M2_ELFS)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(EMU_BIN): $(EMU_SRCS) $(EMU_HDRS) $(COMMON_HDRS) | $(BUILD_DIR)
-	$(HOST_CC) $(CFLAGS_HOST) -O2 $(EMU_SRCS) -o $@
+# Rebuild the emulator when switching between SDL2 and EMU_NO_SDL=1 builds.
+$(EMU_FLAGS_STAMP): FORCE | $(BUILD_DIR)
+	@echo "$(SDL_MODE) $(SDL_CFLAGS)" | cmp -s - $@ || echo "$(SDL_MODE) $(SDL_CFLAGS)" > $@
+
+$(EMU_BIN): $(EMU_SRCS) $(EMU_HDRS) $(COMMON_HDRS) $(EMU_FLAGS_STAMP) | $(BUILD_DIR)
+	@if [ "$(EMU_NO_SDL)" != "1" ] && ! pkg-config --exists sdl2 2>/dev/null; then \
+		echo "ERROR: SDL2 development files not found (pkg-config sdl2)." >&2; \
+		echo "       Install them (Fedora: sudo dnf install -y SDL2-devel)," >&2; \
+		echo "       or build a window-less emulator with: make EMU_NO_SDL=1" >&2; \
+		exit 1; \
+	fi
+	$(HOST_CC) $(CFLAGS_HOST) $(SDL_CFLAGS) -O2 $(EMU_SRCS) -o $@ $(SDL_LIBS)
 
 $(BUILD_DIR)/start_kernel.o: guest/common/start_kernel.S $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -c $< -o $@
@@ -62,6 +97,15 @@ $(BUILD_DIR)/printf.o: guest/common/printf.c guest/common/libc.h $(COMMON_HDRS) 
 $(BUILD_DIR)/putchar_uart.o: guest/os/putchar_uart.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
+$(BUILD_DIR)/gfx.o: guest/common/gfx.c guest/common/gfx.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
+$(BUILD_DIR)/m2_demo.o: guest/isa-tests/m2_demo.c guest/common/libc.h guest/common/gfx.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
+$(BUILD_DIR)/m2_bench.o: guest/isa-tests/m2_bench.c guest/common/libc.h guest/common/gfx.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
 $(BUILD_DIR)/m1_demo.o: guest/isa-tests/m1_demo.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
@@ -73,6 +117,12 @@ $(USER_SMOKE_ELF): $(USER_SMOKE_OBJS) guest/common/link_user.ld $(COMMON_HDRS) |
 
 $(M1_DEMO_ELF): $(M1_DEMO_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M1_DEMO_OBJS) -o $@
+
+$(M2_DEMO_ELF): $(M2_DEMO_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M2_DEMO_OBJS) -o $@
+
+$(M2_BENCH_ELF): $(M2_BENCH_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M2_BENCH_OBJS) -o $@
 
 dump: $(M0_ELFS)
 	$(OBJDUMP) -d $(KERN_SMOKE_ELF)
@@ -152,7 +202,18 @@ check-m0: check-headers $(M0_ELFS)
 check-m1: $(EMU_BIN) $(KERN_SMOKE_ELF) $(M1_DEMO_ELF)
 	./scripts/regress/run_m1.sh
 
-test: check-m0 check-m1
+check-m2: $(EMU_BIN) $(M2_ELFS)
+	./scripts/regress/run_m2.sh
+
+run-m2: $(EMU_BIN) $(M2_DEMO_ELF)
+	./$(EMU_BIN) $(M2_DEMO_ELF)
+
+bench-m2: $(EMU_BIN) $(M2_BENCH_ELF)
+	./$(EMU_BIN) --headless --stats $(M2_BENCH_ELF)
+
+FORCE:
+
+test: check-m0 check-m1 check-m2
 
 clean:
 	rm -rf $(BUILD_DIR)

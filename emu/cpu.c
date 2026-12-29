@@ -1,18 +1,25 @@
 /*
- * cpu.c - Pure C11 RV32IM CPU core (M1).
+ * cpu.c - Pure C11 RV32IM CPU core (M1 + M2 batched polling & fast path).
  *
  * Implements:
  *   - Full RV32I base integer ISA (37 instructions, FENCE funct3==0 as NOP)
  *   - Full RV32M multiply/divide extension (8 instructions, exact spec edge cases)
- *   - M1 SYSTEM: EBREAK graceful halt, ECALL fault (mcause=11), read-only
+ *   - Minimal SYSTEM: EBREAK graceful halt, ECALL fault (mcause=11), read-only
  *     mhartid (0xF14) via CSRRS/CSRRC rs1==0 or CSRRSI/CSRRCI uimm==0
  *   - Strict illegal-instruction, alignment, and access-fault reporting with
  *     circular itrace ring buffer and 32-GPR register dump on stderr.
+ *   - Inline RAM/FB fast paths + batched host event polling (CPU_EVENT_POLL_INTERVAL)
+ *     to achieve >= 25 MIPS at -O2 without sacrificing readability.
  */
 #include "cpu.h"
 
 #include <inttypes.h>
 #include <string.h>
+
+#include "mmio.h"
+
+_Static_assert((CPU_ITRACE_RING_SIZE & (CPU_ITRACE_RING_SIZE - 1u)) == 0u,
+               "CPU_ITRACE_RING_SIZE must be a power of two");
 
 /* ---- RISC-V opcodes ---- */
 #define OPCODE_LUI      0x37u
@@ -27,7 +34,7 @@
 #define OPCODE_MISC_MEM 0x0Fu
 #define OPCODE_SYSTEM   0x73u
 
-/* ---- M1 minimal CSRs / SYSTEM constants ---- */
+/* ---- Minimal CSRs / SYSTEM constants ---- */
 #define CSR_MHARTID     0xF14u
 #define INSN_ECALL      0x00000073u
 #define INSN_EBREAK     0x00100073u
@@ -59,6 +66,93 @@ static inline uint32_t sra_u32(uint32_t val, uint32_t shamt) {
     }
     uint32_t sign = (val & 0x80000000u) ? (~0u << (32u - shamt)) : 0u;
     return (val >> shamt) | sign;
+}
+
+/* ---- Inline little-endian memory fast paths ---- */
+
+static inline uint32_t fast_read_le(const uint8_t *buf, uint32_t off,
+                                    uint32_t size) {
+    if (size == 1u) {
+        return (uint32_t)buf[off];
+    }
+    if (size == 2u) {
+        return (uint32_t)buf[off] | ((uint32_t)buf[off + 1u] << 8);
+    }
+    return (uint32_t)buf[off]
+         | ((uint32_t)buf[off + 1u] << 8)
+         | ((uint32_t)buf[off + 2u] << 16)
+         | ((uint32_t)buf[off + 3u] << 24);
+}
+
+static inline void fast_write_le(uint8_t *buf, uint32_t off, uint32_t size,
+                                 uint32_t val) {
+    buf[off] = (uint8_t)(val & 0xFFu);
+    if (size >= 2u) {
+        buf[off + 1u] = (uint8_t)((val >> 8) & 0xFFu);
+    }
+    if (size == 4u) {
+        buf[off + 2u] = (uint8_t)((val >> 16) & 0xFFu);
+        buf[off + 3u] = (uint8_t)((val >> 24) & 0xFFu);
+    }
+}
+
+static inline bool fast_fetch32(const Bus *bus, uint32_t addr,
+                                uint32_t *insn_out, uint32_t *mcause_out) {
+    if ((addr & 3u) != 0u) {
+        *mcause_out = CAUSE_INSN_MISALIGNED;
+        return false;
+    }
+    uint32_t off = addr - KERNEL_RAM_BASE;
+    if (off > (KERNEL_RAM_SIZE - 4u)) {
+        *mcause_out = CAUSE_INSN_ACCESS_FAULT;
+        return false;
+    }
+    *insn_out = fast_read_le(bus->ram, off, 4u);
+    return true;
+}
+
+static inline bool fast_load(Bus *bus, uint32_t addr, uint32_t size,
+                             uint32_t *val_out, uint32_t *mcause_out) {
+    if ((addr & (size - 1u)) != 0u) {
+        *mcause_out = CAUSE_LOAD_MISALIGNED;
+        return false;
+    }
+    uint32_t ram_off = addr - KERNEL_RAM_BASE;
+    if (ram_off <= (KERNEL_RAM_SIZE - size)) {
+        *val_out = fast_read_le(bus->ram, ram_off, size);
+        return true;
+    }
+    uint32_t fb_off = addr - FB_BASE;
+    if (fb_off <= (FB_SIZE - size)) {
+        *val_out = fast_read_le(bus->fb, fb_off, size);
+        return true;
+    }
+    return bus_load(bus, addr, size, val_out, mcause_out);
+}
+
+/*
+ * Inline store fast path. Sets *mmio_hit_out = true when dispatched to bus_store
+ * so callers only check bus->halted / bus->quit on MMIO writes.
+ */
+static inline bool fast_store(Bus *bus, uint32_t addr, uint32_t size,
+                              uint32_t val, uint32_t *mcause_out,
+                              bool *mmio_hit_out) {
+    if ((addr & (size - 1u)) != 0u) {
+        *mcause_out = CAUSE_STORE_MISALIGNED;
+        return false;
+    }
+    uint32_t ram_off = addr - KERNEL_RAM_BASE;
+    if (ram_off <= (KERNEL_RAM_SIZE - size)) {
+        fast_write_le(bus->ram, ram_off, size, val);
+        return true;
+    }
+    uint32_t fb_off = addr - FB_BASE;
+    if (fb_off <= (FB_SIZE - size)) {
+        fast_write_le(bus->fb, fb_off, size, val);
+        return true;
+    }
+    *mmio_hit_out = true;
+    return bus_store(bus, addr, size, val, mcause_out);
 }
 
 /* ---- 6-format RISC-V immediate decoders ---- */
@@ -93,9 +187,8 @@ static inline uint32_t decode_imm_j(uint32_t insn) {
 }
 
 static inline void cpu_set_reg(Cpu *cpu, uint32_t rd, uint32_t val) {
-    if (rd != 0u) {
-        cpu->x[rd] = val;
-    }
+    cpu->x[rd] = val;
+    cpu->x[0] = 0u;
 }
 
 static void cpu_raise_fault(Cpu *cpu, uint32_t mcause, uint32_t pc,
@@ -208,16 +301,18 @@ static const char *insn_mnemonic(uint32_t insn) {
     }
 }
 
-static void itrace_record(Cpu *cpu, uint32_t pc, uint32_t insn) {
-    cpu->ring[cpu->ring_head].pc = pc;
-    cpu->ring[cpu->ring_head].insn = insn;
-    cpu->ring[cpu->ring_head].seq = cpu->instret;
-    cpu->ring_head = (cpu->ring_head + 1u) % CPU_ITRACE_RING_SIZE;
+static inline void itrace_record(Cpu *cpu, uint32_t pc, uint32_t insn,
+                                 bool print_trace) {
+    uint32_t head = cpu->ring_head;
+    cpu->ring[head].pc = pc;
+    cpu->ring[head].insn = insn;
+    cpu->ring[head].seq = cpu->instret;
+    cpu->ring_head = (head + 1u) & (CPU_ITRACE_RING_SIZE - 1u);
     if (cpu->ring_count < CPU_ITRACE_RING_SIZE) {
         cpu->ring_count++;
     }
 
-    if (cpu->itrace_enabled) {
+    if (print_trace) {
         fprintf(stderr, "[itrace] #%" PRIu64 " pc=0x%08" PRIx32 " insn=0x%08" PRIx32 "  %s\n",
                 cpu->instret, pc, insn, insn_mnemonic(insn));
     }
@@ -229,21 +324,17 @@ void cpu_init(Cpu *cpu, uint32_t reset_pc, bool itrace_enabled) {
     cpu->itrace_enabled = itrace_enabled;
 }
 
-bool cpu_step(Cpu *cpu, Bus *bus) {
-    if (cpu->halted) {
-        return false;
-    }
-
+static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
     const uint32_t pc = cpu->pc;
     uint32_t insn = 0u;
     uint32_t cause = 0u;
 
-    if (!bus_fetch32(bus, pc, &insn, &cause)) {
+    if (!fast_fetch32(bus, pc, &insn, &cause)) {
         cpu_raise_fault(cpu, cause, pc, pc);
         return false;
     }
 
-    itrace_record(cpu, pc, insn);
+    itrace_record(cpu, pc, insn, print_trace);
 
     const uint32_t opcode = insn & 0x7Fu;
     const uint32_t rd     = (insn >> 7) & 0x1Fu;
@@ -319,31 +410,46 @@ bool cpu_step(Cpu *cpu, Bus *bus) {
         uint32_t addr = v1 + decode_imm_i(insn);
         uint32_t raw = 0u;
         uint32_t result = 0u;
-        uint32_t size = 0u;
 
         switch (funct3) {
-        case 0u: size = 1u; break; /* LB  */
-        case 1u: size = 2u; break; /* LH  */
-        case 2u: size = 4u; break; /* LW  */
-        case 4u: size = 1u; break; /* LBU */
-        case 5u: size = 2u; break; /* LHU */
+        case 0u: /* LB */
+            if (!fast_load(bus, addr, 1u, &raw, &cause)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            result = sext_u32(raw & 0xFFu, 8u);
+            break;
+        case 1u: /* LH */
+            if (!fast_load(bus, addr, 2u, &raw, &cause)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            result = sext_u32(raw & 0xFFFFu, 16u);
+            break;
+        case 2u: /* LW */
+            if (!fast_load(bus, addr, 4u, &raw, &cause)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            result = raw;
+            break;
+        case 4u: /* LBU */
+            if (!fast_load(bus, addr, 1u, &raw, &cause)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            result = raw & 0xFFu;
+            break;
+        case 5u: /* LHU */
+            if (!fast_load(bus, addr, 2u, &raw, &cause)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            result = raw & 0xFFFFu;
+            break;
         default:
             cpu_raise_fault(cpu, CAUSE_ILLEGAL_INSN, pc, insn);
             return false;
-        }
-
-        if (!bus_load(bus, addr, size, &raw, &cause)) {
-            cpu_raise_fault(cpu, cause, pc, addr);
-            return false;
-        }
-
-        switch (funct3) {
-        case 0u: result = sext_u32(raw & 0xFFu, 8u); break;
-        case 1u: result = sext_u32(raw & 0xFFFFu, 16u); break;
-        case 2u: result = raw; break;
-        case 4u: result = raw & 0xFFu; break;
-        case 5u: result = raw & 0xFFFFu; break;
-        default: break;
         }
         cpu_set_reg(cpu, rd, result);
         break;
@@ -351,19 +457,49 @@ bool cpu_step(Cpu *cpu, Bus *bus) {
 
     case OPCODE_STORE: {
         uint32_t addr = v1 + decode_imm_s(insn);
-        uint32_t size = 0u;
+        bool mmio_hit = false;
+
         switch (funct3) {
-        case 0u: size = 1u; break; /* SB */
-        case 1u: size = 2u; break; /* SH */
-        case 2u: size = 4u; break; /* SW */
+        case 0u: /* SB */
+            if (!fast_store(bus, addr, 1u, v2, &cause, &mmio_hit)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            break;
+        case 1u: /* SH */
+            if (!fast_store(bus, addr, 2u, v2, &cause, &mmio_hit)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            break;
+        case 2u: /* SW */
+            if (!fast_store(bus, addr, 4u, v2, &cause, &mmio_hit)) {
+                cpu_raise_fault(cpu, cause, pc, addr);
+                return false;
+            }
+            break;
         default:
             cpu_raise_fault(cpu, CAUSE_ILLEGAL_INSN, pc, insn);
             return false;
         }
 
-        if (!bus_store(bus, addr, size, v2, &cause)) {
-            cpu_raise_fault(cpu, cause, pc, addr);
-            return false;
+        if (mmio_hit) {
+            if (bus->halted) {
+                cpu->pc = next_pc;
+                cpu->instret++;
+                cpu->halted = true;
+                cpu->stop_reason = CPU_STOP_HALT;
+                cpu->exit_code = bus->halt_code;
+                return false;
+            }
+            if (bus->quit) {
+                cpu->pc = next_pc;
+                cpu->instret++;
+                cpu->halted = true;
+                cpu->stop_reason = CPU_STOP_QUIT;
+                cpu->exit_code = 0;
+                return false;
+            }
         }
         break;
     }
@@ -512,7 +648,7 @@ bool cpu_step(Cpu *cpu, Bus *bus) {
             cpu_raise_fault(cpu, CAUSE_ECALL_M, pc, 0u);
             return false;
         }
-        /* Minimal M1 Zicsr: read-only mhartid (0xF14) via CSRRS/CSRRC (rs1==0)
+        /* Minimal Zicsr: read-only mhartid (0xF14) via CSRRS/CSRRC (rs1==0)
          * or CSRRSI/CSRRCI (uimm==0). Any write or other CSR is illegal. */
         if ((funct3 == 2u || funct3 == 3u || funct3 == 6u || funct3 == 7u) &&
             ((insn >> 20) == CSR_MHARTID) && rs1 == 0u) {
@@ -529,14 +665,14 @@ bool cpu_step(Cpu *cpu, Bus *bus) {
 
     cpu->pc = next_pc;
     cpu->instret++;
+    return true;
+}
 
-    if (bus->halted) {
-        cpu->halted = true;
-        cpu->stop_reason = CPU_STOP_HALT;
-        cpu->exit_code = bus->halt_code;
+bool cpu_step(Cpu *cpu, Bus *bus) {
+    if (cpu->halted) {
         return false;
     }
-    return true;
+    return cpu_step_inline(cpu, bus, cpu->itrace_enabled);
 }
 
 void cpu_run(Cpu *cpu, Bus *bus, uint64_t max_insts) {
@@ -547,7 +683,44 @@ void cpu_run(Cpu *cpu, Bus *bus, uint64_t max_insts) {
             cpu->exit_code = 1;
             return;
         }
-        cpu_step(cpu, bus);
+
+        uint64_t batch = CPU_EVENT_POLL_INTERVAL;
+        if (max_insts > 0u) {
+            uint64_t rem = max_insts - cpu->instret;
+            if (rem < batch) {
+                batch = rem;
+            }
+        }
+
+        if (cpu->itrace_enabled) {
+            for (uint64_t i = 0u; i < batch; i++) {
+                if (!cpu_step_inline(cpu, bus, true)) {
+                    return;
+                }
+            }
+        } else {
+            for (uint64_t i = 0u; i < batch; i++) {
+                if (!cpu_step_inline(cpu, bus, false)) {
+                    return;
+                }
+            }
+        }
+
+        if (max_insts > 0u && cpu->instret >= max_insts) {
+            cpu->halted = true;
+            cpu->stop_reason = CPU_STOP_MAX_INSTS;
+            cpu->exit_code = 1;
+            return;
+        }
+
+        /* Batched host SDL event polling (never per-instruction). */
+        if (bus->dev != NULL && dev_sdl_poll_events(bus->dev)) {
+            bus->quit = true;
+            cpu->halted = true;
+            cpu->stop_reason = CPU_STOP_QUIT;
+            cpu->exit_code = 0;
+            return;
+        }
     }
 }
 
@@ -586,9 +759,9 @@ void cpu_dump_itrace_ring(const Cpu *cpu, FILE *out) {
         return;
     }
     uint32_t start = (cpu->ring_head + CPU_ITRACE_RING_SIZE - cpu->ring_count)
-                     % CPU_ITRACE_RING_SIZE;
+                     & (CPU_ITRACE_RING_SIZE - 1u);
     for (uint32_t i = 0u; i < cpu->ring_count; i++) {
-        const ItraceEntry *e = &cpu->ring[(start + i) % CPU_ITRACE_RING_SIZE];
+        const ItraceEntry *e = &cpu->ring[(start + i) & (CPU_ITRACE_RING_SIZE - 1u)];
         fprintf(out, "  #%" PRIu64 " pc=0x%08" PRIx32 " insn=0x%08" PRIx32 "  %s\n",
                 e->seq, e->pc, e->insn, insn_mnemonic(e->insn));
     }

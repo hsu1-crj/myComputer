@@ -1,9 +1,9 @@
 /*
- * main.c - CLI entrypoint for MyComputer RV32IM emulator (pure C11).
+ * main.c - CLI entrypoint for MyComputer RV32IM emulator (M2, pure C11).
  *
- * Hand-written argv parser (no POSIX getopt/strdup/<unistd.h>).
+ * Hand-written pure C11 argv parser (zero POSIX-only APIs).
  * stdout is strictly reserved for guest MMIO_UART_TX output; all emulator
- * diagnostics, itrace, and register dumps go to stderr.
+ * diagnostics, itrace, register dumps, and --stats output go to stderr.
  */
 #include <errno.h>
 #include <inttypes.h>
@@ -15,6 +15,7 @@
 
 #include "bus.h"
 #include "cpu.h"
+#include "dev_sdl.h"
 #include "loader.h"
 
 static void print_usage(FILE *out, const char *prog) {
@@ -22,10 +23,15 @@ static void print_usage(FILE *out, const char *prog) {
             "Usage: %s [options] <kernel.elf>\n"
             "\n"
             "Options:\n"
-            "  --itrace          Print every executed instruction to stderr (default: off)\n"
-            "  --dump-regs       Dump 32 GPRs to stderr on normal halt as well\n"
-            "  --max-insts <N>   Stop with non-zero exit if N instructions are executed\n"
-            "  -h, --help        Show this help message and exit\n",
+            "  --itrace                  Print every executed instruction to stderr (default: off)\n"
+            "  --dump-regs               Dump 32 GPRs to stderr on normal halt as well\n"
+            "  --max-insts <N>           Stop with non-zero exit if N instructions are executed\n"
+            "  --headless                Disable SDL2 window creation (headless regression mode)\n"
+            "  --dump-fb <path>          Write PPM (P6) snapshot on framebuffer present\n"
+            "  --dump-fb-seq <prefix>    Write <prefix>_NNN.ppm on each framebuffer present\n"
+            "  --inject-keys <k1,k2,...> Scripted key sequence injected on framebuffer presents\n"
+            "  --stats                   Print wall time, instret, and MIPS to stderr on exit\n"
+            "  -h, --help                Show this help message and exit\n",
             prog);
 }
 
@@ -43,14 +49,39 @@ static bool parse_u64(const char *s, uint64_t *out) {
     return true;
 }
 
+static bool match_opt_value(int argc, char **argv, int *idx, const char *name,
+                            const char **val_out, bool *missing_arg_out) {
+    const char *arg = argv[*idx];
+    size_t nlen = strlen(name);
+
+    if (strcmp(arg, name) == 0) {
+        if (*idx + 1 >= argc) {
+            *missing_arg_out = true;
+            return true;
+        }
+        (*idx)++;
+        *val_out = argv[*idx];
+        return true;
+    }
+    if (strncmp(arg, name, nlen) == 0 && arg[nlen] == '=') {
+        *val_out = arg + nlen + 1u;
+        return true;
+    }
+    return false;
+}
+
 int main(int argc, char **argv) {
     const char *prog = (argc > 0 && argv[0] != NULL) ? argv[0] : "mycomputer";
     bool itrace = false;
     bool dump_regs = false;
+    bool show_stats = false;
     uint64_t max_insts = 0u;
     bool has_max_insts = false;
     const char *elf_path = NULL;
     bool end_of_opts = false;
+
+    DevSdlConfig dev_cfg;
+    memset(&dev_cfg, 0, sizeof(dev_cfg));
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -59,6 +90,9 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!end_of_opts && arg[0] == '-' && arg[1] != '\0') {
+            const char *opt_val = NULL;
+            bool missing_arg = false;
+
             if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
                 print_usage(stdout, prog);
                 return 0;
@@ -71,30 +105,56 @@ int main(int argc, char **argv) {
                 dump_regs = true;
                 continue;
             }
-            if (strcmp(arg, "--max-insts") == 0) {
-                if (i + 1 >= argc) {
+            if (strcmp(arg, "--headless") == 0) {
+                dev_cfg.headless = true;
+                continue;
+            }
+            if (strcmp(arg, "--stats") == 0) {
+                show_stats = true;
+                continue;
+            }
+            if (match_opt_value(argc, argv, &i, "--max-insts", &opt_val, &missing_arg)) {
+                if (missing_arg) {
                     fprintf(stderr, "[emu] ERROR: --max-insts requires an argument\n");
                     print_usage(stderr, prog);
                     return 2;
                 }
-                i++;
-                if (!parse_u64(argv[i], &max_insts) || max_insts == 0u) {
+                if (!parse_u64(opt_val, &max_insts) || max_insts == 0u) {
                     fprintf(stderr, "[emu] ERROR: invalid --max-insts value '%s'\n",
-                            argv[i]);
+                            opt_val);
                     return 2;
                 }
                 has_max_insts = true;
                 continue;
             }
-            if (strncmp(arg, "--max-insts=", 12u) == 0) {
-                const char *val = arg + 12u;
-                if (!parse_u64(val, &max_insts) || max_insts == 0u) {
-                    fprintf(stderr, "[emu] ERROR: invalid --max-insts value '%s'\n", val);
+            if (match_opt_value(argc, argv, &i, "--dump-fb", &opt_val, &missing_arg)) {
+                if (missing_arg || opt_val[0] == '\0') {
+                    fprintf(stderr, "[emu] ERROR: --dump-fb requires a non-empty path\n");
+                    print_usage(stderr, prog);
                     return 2;
                 }
-                has_max_insts = true;
+                dev_cfg.dump_fb_path = opt_val;
                 continue;
             }
+            if (match_opt_value(argc, argv, &i, "--dump-fb-seq", &opt_val, &missing_arg)) {
+                if (missing_arg || opt_val[0] == '\0') {
+                    fprintf(stderr, "[emu] ERROR: --dump-fb-seq requires a non-empty prefix\n");
+                    print_usage(stderr, prog);
+                    return 2;
+                }
+                dev_cfg.dump_fb_seq_prefix = opt_val;
+                continue;
+            }
+            if (match_opt_value(argc, argv, &i, "--inject-keys", &opt_val, &missing_arg)) {
+                if (missing_arg) {
+                    fprintf(stderr, "[emu] ERROR: --inject-keys requires an argument\n");
+                    print_usage(stderr, prog);
+                    return 2;
+                }
+                dev_cfg.inject_keys = opt_val;
+                continue;
+            }
+
             fprintf(stderr, "[emu] ERROR: unknown option '%s'\n", arg);
             print_usage(stderr, prog);
             return 2;
@@ -114,20 +174,31 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    DevSdl *dev = dev_sdl_create(&dev_cfg);
+    if (dev == NULL) {
+        fprintf(stderr, "[emu] ERROR: failed to initialize host device backend\n");
+        return 1;
+    }
+
     Bus bus;
-    if (!bus_init(&bus)) {
+    if (!bus_init(&bus, dev)) {
+        dev_sdl_destroy(dev);
         return 1;
     }
 
     uint32_t entry_pc = 0u;
     if (!loader_load_elf(&bus, elf_path, &entry_pc)) {
         bus_destroy(&bus);
+        dev_sdl_destroy(dev);
         return 1;
     }
 
     Cpu cpu;
     cpu_init(&cpu, entry_pc, itrace);
+
+    uint64_t t_start_us = dev_sdl_time_us(dev);
     cpu_run(&cpu, &bus, has_max_insts ? max_insts : 0u);
+    uint64_t t_end_us = dev_sdl_time_us(dev);
 
     fflush(stdout);
 
@@ -143,7 +214,19 @@ int main(int argc, char **argv) {
         cpu_dump_regs(&cpu, stderr);
     }
 
+    if (show_stats) {
+        uint64_t elapsed_us = (t_end_us >= t_start_us) ? (t_end_us - t_start_us) : 0u;
+        double wall_ms = (double)elapsed_us / 1000.0;
+        double mips = (elapsed_us > 0u) ? ((double)cpu.instret / (double)elapsed_us) : 0.0;
+        fprintf(stderr,
+                "[emu] stats: instret=%" PRIu64 " wall_us=%" PRIu64
+                " (%.3f ms) MIPS=%.2f presents=%" PRIu64 "\n",
+                cpu.instret, elapsed_us, wall_ms, mips,
+                dev_sdl_present_count(dev));
+    }
+
     int exit_code = cpu.exit_code;
     bus_destroy(&bus);
+    dev_sdl_destroy(dev);
     return exit_code;
 }
