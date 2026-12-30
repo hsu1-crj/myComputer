@@ -1,10 +1,10 @@
-# M6: Windows 交叉编译与打包（答辩双保险）
+# M6: Windows 交叉编译与打包（跨平台兜底）
 
 ## 目的
 
-答辩演示机不一定能运行 Linux。M6 提供一条从源码直接产出 Windows x86-64
+现场演示机不一定能运行 Linux。M6 提供一条从源码直接产出 Windows x86-64
 模拟器的路径，并把模拟器与全部演示资产打成单 zip，复制到任何 Windows
-机器解压即可运行，作为 Linux 现场演示的“双保险”。
+机器解压即可运行，作为 Linux 现场演示的备用方案。
 
 ## 构建步骤（在 Fedora 开发机上执行）
 
@@ -67,7 +67,7 @@ wine build/win/MyComputer.exe --headless --stats --max-insts 100000 \
 输出与 Linux 版一致：内核 boot 日志、RomFS 发现 5 个文件、菜单进入，
 直至 `--max-insts` 上限正常停机。SDL3 在 wine 下初始化正常。
 
-## Windows 侧使用说明（双保险流程）
+## Windows 侧使用说明（备用方案流程）
 
 1. 把 `build/MyComputer-win64.zip` 拷贝到 Windows 机器（U 盘/网盘均可），
    解压到任意目录（例如 `C:\MyComputer`）。
@@ -92,7 +92,7 @@ wine build/win/MyComputer.exe --headless --stats --max-insts 100000 \
 ### 兜底顺序
 
 1. Linux 开发机现场演示（主）；
-2. Windows exe 窗口演示（双保险，本包）；
+2. Windows exe 窗口演示（备用方案，本包）；
 3. Windows exe 无头模式 + 预先导出的 `--dump-fb-seq` 帧序列（投影或录屏兜底）。
 
 ## 工具链缺失时的行为

@@ -101,7 +101,7 @@ USER_COMMON_OBJS := $(BUILD_DIR)/crt0_user.o \
 FAULT_DEMO_OBJS := $(USER_COMMON_OBJS) $(BUILD_DIR)/fault_demo.o
 M3_ELFS         := $(KERNEL_ELF) $(FAULT_DEMO_ELF)
 
-.PHONY: all dump check-headers check-m0 check-m1 check-m2 run-m2 bench-m2 check-m3 run-m3 check-m4 run-m4 demo-m4 demo demo-headless demo-defense check-m5 bench-m5-a1 check-m5-bench bench-m5-a2 test clean FORCE
+.PHONY: all dump check-headers check-m0 check-m1 check-m2 run-m2 bench-m2 check-m3 run-m3 check-m4 run-m4 demo-m4 demo demo-headless check-m5 bench-m5-a1 check-m5-bench bench-m5-a2 test clean FORCE
 
 all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF) $(M2_ELFS) $(M3_ELFS) $(M4_ELFS) $(INFER_BENCH_ELF) $(M5BENCH_ELF) $(M5BENCH_SINGLE)
 
@@ -243,14 +243,9 @@ $(INFER_ELF): $(INFER_OBJS) guest/common/link_user.ld $(COMMON_HDRS) | $(BUILD_D
 $(INFER_BENCH_ELF): $(INFER_BENCH_OBJS) guest/common/link_user.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_USER) $(INFER_BENCH_OBJS) -o $@
 
-# M6 PC-side assets. Per the M6 plan the answer-defense PPT is packed into
-# slides.pack itself (built reproducibly by tools/build_defense_slides.py from
-# the rendered PNGs; pack_slides.py --demo remains available for the 4-page
-# demo deck). Model + sample assets via uv + Python 3.12.
-$(BUILD_DIR)/slides.pack: tools/build_defense_slides.py $(wildcard assets/defense_slides/*.png)
-	python3 tools/build_defense_slides.py -o $@
-
-$(BUILD_DIR)/model.bin $(BUILD_DIR)/mnist_samples.bin: tools/export_model.py tools/ref_infer.py tools/pyproject.toml
+# M4 PC-side assets (slides.pack / model.bin / mnist_samples.bin) via uv + Python 3.12.
+$(M4_ASSETS): tools/pack_slides.py tools/export_model.py tools/ref_infer.py tools/pyproject.toml
+	cd tools && uv run python pack_slides.py --demo -o ../build/slides.pack
 	cd tools && uv run python export_model.py --out-dir ../build
 
 dump: $(M0_ELFS)
@@ -394,23 +389,6 @@ demo-headless: all
 	    -r $(BUILD_DIR)/model.bin -r $(BUILD_DIR)/mnist_samples.bin \
 	    --max-insts 6000000000 $(KERNEL_ELF)
 	@echo "[demo-headless] key frames written to $(BUILD_DIR)/m4_frame_*.ppm"
-
-# Run the defense PPT (slides.pack itself, see the M6 asset rules above)
-# inside the real system.
-demo-defense: all $(BUILD_DIR)/slides.pack
-	@if [ -z "$${DISPLAY:-}" ] && [ -z "$${WAYLAND_DISPLAY:-}" ]; then \
-		echo "NOTE: no display; falling back to headless frame dump." >&2; \
-		rm -f $(BUILD_DIR)/defense_frame_*.ppm; \
-		./$(EMU_BIN) --headless --stats --dump-fb-seq $(BUILD_DIR)/defense_frame \
-		    --inject-keys "1,esc,q" \
-		    -r $(SLIDES_ELF) -r $(BUILD_DIR)/slides.pack \
-		    -r $(BUILD_DIR)/model.bin -r $(BUILD_DIR)/mnist_samples.bin \
-		    --max-insts 2000000000 $(KERNEL_ELF); \
-		echo "[demo-defense] key frames written to $(BUILD_DIR)/defense_frame_*.ppm"; \
-	else \
-		./$(EMU_BIN) -r $(SLIDES_ELF) -r $(BUILD_DIR)/slides.pack \
-		    -r $(BUILD_DIR)/model.bin -r $(BUILD_DIR)/mnist_samples.bin $(KERNEL_ELF); \
-	fi
 
 FORCE:
 
