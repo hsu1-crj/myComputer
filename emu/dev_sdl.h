@@ -1,6 +1,6 @@
 /*
- * dev_sdl.h - Host display, keyboard FIFO, monotonic timer, and headless
- *             capture backend interface for MyComputer (M2, pure C11).
+ * dev_sdl.h - Host display, keyboard FIFO, mouse state, monotonic timer, and
+ *             headless capture backend interface for MyComputer (M2/M3, pure C11).
  */
 #ifndef EMU_DEV_SDL_H
 #define EMU_DEV_SDL_H
@@ -26,6 +26,9 @@ uint64_t dev_sdl_time_us(DevSdl *dev);
 
 bool     dev_sdl_kbd_push(DevSdl *dev, uint32_t event);
 uint32_t dev_sdl_kbd_pop(DevSdl *dev);
+
+uint32_t dev_sdl_mouse_xy(const DevSdl *dev);
+uint32_t dev_sdl_mouse_btn(const DevSdl *dev);
 
 /* Poll host window/input events. Returns true once SDL_QUIT is requested. */
 bool     dev_sdl_poll_events(DevSdl *dev);

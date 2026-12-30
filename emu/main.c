@@ -1,5 +1,5 @@
 /*
- * main.c - CLI entrypoint for MyComputer RV32IM emulator (M2, pure C11).
+ * main.c - CLI entrypoint for MyComputer RV32IM+Zicsr emulator (M3, pure C11).
  *
  * Hand-written pure C11 argv parser (zero POSIX-only APIs).
  * stdout is strictly reserved for guest MMIO_UART_TX output; all emulator
@@ -23,8 +23,11 @@ static void print_usage(FILE *out, const char *prog) {
             "Usage: %s [options] <kernel.elf>\n"
             "\n"
             "Options:\n"
+            "  -r <path>                 Add file to RomFS at 0x8100_0000 (repeatable)\n"
+            "  -r <name>=<path>          Add file to RomFS under explicit name (repeatable)\n"
+            "  --mtime-div <N>           CLINT mtime ticks every N retired insts (default: 1)\n"
             "  --itrace                  Print every executed instruction to stderr (default: off)\n"
-            "  --dump-regs               Dump 32 GPRs to stderr on normal halt as well\n"
+            "  --dump-regs               Dump GPRs and CSRs to stderr on normal halt as well\n"
             "  --max-insts <N>           Stop with non-zero exit if N instructions are executed\n"
             "  --headless                Disable SDL2 window creation (headless regression mode)\n"
             "  --dump-fb <path>          Write PPM (P6) snapshot on framebuffer present\n"
@@ -77,8 +80,19 @@ int main(int argc, char **argv) {
     bool show_stats = false;
     uint64_t max_insts = 0u;
     bool has_max_insts = false;
+    uint64_t mtime_div = 1u;
     const char *elf_path = NULL;
     bool end_of_opts = false;
+
+    const char **romfs_specs = NULL;
+    size_t romfs_count = 0u;
+    if (argc > 1) {
+        romfs_specs = (const char **)malloc((size_t)argc * sizeof(const char *));
+        if (romfs_specs == NULL) {
+            fprintf(stderr, "[emu] ERROR: out of memory parsing arguments\n");
+            return 1;
+        }
+    }
 
     DevSdlConfig dev_cfg;
     memset(&dev_cfg, 0, sizeof(dev_cfg));
@@ -95,6 +109,7 @@ int main(int argc, char **argv) {
 
             if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
                 print_usage(stdout, prog);
+                free(romfs_specs);
                 return 0;
             }
             if (strcmp(arg, "--itrace") == 0) {
@@ -113,15 +128,42 @@ int main(int argc, char **argv) {
                 show_stats = true;
                 continue;
             }
+            if (match_opt_value(argc, argv, &i, "-r", &opt_val, &missing_arg)) {
+                if (missing_arg || opt_val[0] == '\0') {
+                    fprintf(stderr, "[emu] ERROR: -r requires <path> or <name>=<path>\n");
+                    print_usage(stderr, prog);
+                    free(romfs_specs);
+                    return 2;
+                }
+                romfs_specs[romfs_count++] = opt_val;
+                continue;
+            }
+            if (match_opt_value(argc, argv, &i, "--mtime-div", &opt_val, &missing_arg)) {
+                if (missing_arg) {
+                    fprintf(stderr, "[emu] ERROR: --mtime-div requires an argument\n");
+                    print_usage(stderr, prog);
+                    free(romfs_specs);
+                    return 2;
+                }
+                if (!parse_u64(opt_val, &mtime_div) || mtime_div == 0u) {
+                    fprintf(stderr, "[emu] ERROR: invalid --mtime-div value '%s' (must be >= 1)\n",
+                            opt_val);
+                    free(romfs_specs);
+                    return 2;
+                }
+                continue;
+            }
             if (match_opt_value(argc, argv, &i, "--max-insts", &opt_val, &missing_arg)) {
                 if (missing_arg) {
                     fprintf(stderr, "[emu] ERROR: --max-insts requires an argument\n");
                     print_usage(stderr, prog);
+                    free(romfs_specs);
                     return 2;
                 }
                 if (!parse_u64(opt_val, &max_insts) || max_insts == 0u) {
                     fprintf(stderr, "[emu] ERROR: invalid --max-insts value '%s'\n",
                             opt_val);
+                    free(romfs_specs);
                     return 2;
                 }
                 has_max_insts = true;
@@ -131,6 +173,7 @@ int main(int argc, char **argv) {
                 if (missing_arg || opt_val[0] == '\0') {
                     fprintf(stderr, "[emu] ERROR: --dump-fb requires a non-empty path\n");
                     print_usage(stderr, prog);
+                    free(romfs_specs);
                     return 2;
                 }
                 dev_cfg.dump_fb_path = opt_val;
@@ -140,6 +183,7 @@ int main(int argc, char **argv) {
                 if (missing_arg || opt_val[0] == '\0') {
                     fprintf(stderr, "[emu] ERROR: --dump-fb-seq requires a non-empty prefix\n");
                     print_usage(stderr, prog);
+                    free(romfs_specs);
                     return 2;
                 }
                 dev_cfg.dump_fb_seq_prefix = opt_val;
@@ -149,6 +193,7 @@ int main(int argc, char **argv) {
                 if (missing_arg) {
                     fprintf(stderr, "[emu] ERROR: --inject-keys requires an argument\n");
                     print_usage(stderr, prog);
+                    free(romfs_specs);
                     return 2;
                 }
                 dev_cfg.inject_keys = opt_val;
@@ -157,12 +202,14 @@ int main(int argc, char **argv) {
 
             fprintf(stderr, "[emu] ERROR: unknown option '%s'\n", arg);
             print_usage(stderr, prog);
+            free(romfs_specs);
             return 2;
         }
 
         if (elf_path != NULL) {
             fprintf(stderr, "[emu] ERROR: unexpected extra argument '%s'\n", arg);
             print_usage(stderr, prog);
+            free(romfs_specs);
             return 2;
         }
         elf_path = arg;
@@ -171,20 +218,32 @@ int main(int argc, char **argv) {
     if (elf_path == NULL) {
         fprintf(stderr, "[emu] ERROR: missing <kernel.elf> path\n");
         print_usage(stderr, prog);
+        free(romfs_specs);
         return 2;
     }
 
     DevSdl *dev = dev_sdl_create(&dev_cfg);
     if (dev == NULL) {
         fprintf(stderr, "[emu] ERROR: failed to initialize host device backend\n");
+        free(romfs_specs);
         return 1;
     }
 
     Bus bus;
-    if (!bus_init(&bus, dev)) {
+    if (!bus_init(&bus, dev, mtime_div)) {
         dev_sdl_destroy(dev);
+        free(romfs_specs);
         return 1;
     }
+
+    if (!loader_build_romfs(&bus, romfs_specs, romfs_count)) {
+        bus_destroy(&bus);
+        dev_sdl_destroy(dev);
+        free(romfs_specs);
+        return 1;
+    }
+    free(romfs_specs);
+    romfs_specs = NULL;
 
     uint32_t entry_pc = 0u;
     if (!loader_load_elf(&bus, elf_path, &entry_pc)) {

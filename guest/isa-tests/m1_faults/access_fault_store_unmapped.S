@@ -1,4 +1,4 @@
-/* Store access fault past Kernel RAM (0x8040_0000) -> mcause = 7 */
+/* Store access fault to unmapped address (0x8500_0000) -> mcause = 7 */
 #include "mmio.h"
 
     .section .text.init, "ax", @progbits
@@ -6,7 +6,7 @@
     .align 2
     .globl _start
 _start:
-    li   t0, KERNEL_RAM_END
+    li   t0, 0x85000000
     sw   zero, 0(t0)
     li   t0, MMIO_HALT
     sw   zero, 0(t0)

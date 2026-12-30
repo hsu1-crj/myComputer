@@ -1,5 +1,5 @@
 /*
- * cpu.h - RV32IM + minimal SYSTEM/Zicsr CPU state and interface (M1/M2).
+ * cpu.h - RV32IM + Zicsr + M/U privilege CPU state and interface (M3).
  */
 #ifndef EMU_CPU_H
 #define EMU_CPU_H
@@ -9,6 +9,7 @@
 #include <stdio.h>
 
 #include "bus.h"
+#include "csr.h"
 
 #define CPU_ITRACE_RING_SIZE    32u
 #define CPU_EVENT_POLL_INTERVAL 16384u
@@ -32,6 +33,7 @@ typedef struct {
     uint32_t      x[32];
     uint32_t      pc;
     uint64_t      instret;
+    CsrFile       csr;
 
     bool          halted;
     CpuStopReason stop_reason;
@@ -49,7 +51,7 @@ typedef struct {
 
 void cpu_init(Cpu *cpu, uint32_t reset_pc, bool itrace_enabled);
 
-/* Execute a single instruction. Returns false when CPU has halted/faulted/quit. */
+/* Execute a single instruction or trap. Returns false when CPU has halted/faulted/quit. */
 bool cpu_step(Cpu *cpu, Bus *bus);
 
 /* Run until halt, quit, fault, or max_insts (0 = unlimited). */

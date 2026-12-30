@@ -1,4 +1,4 @@
-# MyComputer Top-Level Makefile (M0 + M1 + M2)
+# MyComputer Top-Level Makefile (M0 + M1 + M2 + M3)
 
 HOST_CC       := clang
 GUEST_CC      := clang
@@ -14,8 +14,8 @@ BUILD_DIR     := build
 COMMON_HDRS   := $(sort $(wildcard common/*.h))
 
 EMU_BIN       := $(BUILD_DIR)/mycomputer
-EMU_SRCS      := emu/bus.c emu/cpu.c emu/dev_sdl.c emu/loader.c emu/main.c
-EMU_HDRS      := emu/bus.h emu/cpu.h emu/dev_sdl.h emu/loader.h
+EMU_SRCS      := emu/bus.c emu/clint.c emu/cpu.c emu/csr.c emu/dev_sdl.c emu/loader.c emu/main.c
+EMU_HDRS      := emu/bus.h emu/clint.h emu/cpu.h emu/csr.h emu/dev_sdl.h emu/loader.h
 
 # SDL2: default build uses real SDL2 via pkg-config. `make EMU_NO_SDL=1` builds a
 # window-less emulator (-DMYCOMPUTER_NO_SDL) for hosts without SDL2-devel.
@@ -56,9 +56,32 @@ M2_DEMO_OBJS    := $(M2_COMMON_OBJS) $(BUILD_DIR)/m2_demo.o
 M2_BENCH_OBJS   := $(M2_COMMON_OBJS) $(BUILD_DIR)/m2_bench.o
 M2_ELFS         := $(M2_DEMO_ELF) $(M2_BENCH_ELF)
 
-.PHONY: all dump check-headers check-m0 check-m1 check-m2 run-m2 bench-m2 test clean FORCE
+KERNEL_ELF      := $(BUILD_DIR)/kernel.elf
+KERNEL_HDRS     := guest/os/kernel.h guest/common/libc.h guest/common/gfx.h $(COMMON_HDRS)
+KERNEL_OBJS     := $(BUILD_DIR)/start_kernel.o \
+                   $(BUILD_DIR)/string.o \
+                   $(BUILD_DIR)/printf.o \
+                   $(BUILD_DIR)/putchar_uart.o \
+                   $(BUILD_DIR)/gfx.o \
+                   $(BUILD_DIR)/os_trap_asm.o \
+                   $(BUILD_DIR)/os_trap.o \
+                   $(BUILD_DIR)/os_syscall.o \
+                   $(BUILD_DIR)/os_romfs.o \
+                   $(BUILD_DIR)/os_elf_load.o \
+                   $(BUILD_DIR)/os_kernel.o
 
-all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF) $(M2_ELFS)
+FAULT_DEMO_ELF  := $(BUILD_DIR)/fault_demo.elf
+USER_COMMON_OBJS := $(BUILD_DIR)/crt0_user.o \
+                    $(BUILD_DIR)/string.o \
+                    $(BUILD_DIR)/printf.o \
+                    $(BUILD_DIR)/putchar_sys.o \
+                    $(BUILD_DIR)/gfx.o
+FAULT_DEMO_OBJS := $(USER_COMMON_OBJS) $(BUILD_DIR)/fault_demo.o
+M3_ELFS         := $(KERNEL_ELF) $(FAULT_DEMO_ELF)
+
+.PHONY: all dump check-headers check-m0 check-m1 check-m2 run-m2 bench-m2 check-m3 run-m3 test clean FORCE
+
+all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF) $(M2_ELFS) $(M3_ELFS)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -97,6 +120,9 @@ $(BUILD_DIR)/printf.o: guest/common/printf.c guest/common/libc.h $(COMMON_HDRS) 
 $(BUILD_DIR)/putchar_uart.o: guest/os/putchar_uart.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
+$(BUILD_DIR)/putchar_sys.o: guest/common/putchar_sys.c guest/common/libc.h guest/common/syscall.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
 $(BUILD_DIR)/gfx.o: guest/common/gfx.c guest/common/gfx.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
@@ -107,6 +133,27 @@ $(BUILD_DIR)/m2_bench.o: guest/isa-tests/m2_bench.c guest/common/libc.h guest/co
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
 $(BUILD_DIR)/m1_demo.o: guest/isa-tests/m1_demo.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
+$(BUILD_DIR)/os_trap_asm.o: guest/os/trap.S $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -Werror -Iguest/common -Iguest/os -c $< -o $@
+
+$(BUILD_DIR)/os_trap.o: guest/os/trap.c $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -Iguest/os -c $< -o $@
+
+$(BUILD_DIR)/os_syscall.o: guest/os/syscall.c $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -Iguest/os -c $< -o $@
+
+$(BUILD_DIR)/os_romfs.o: guest/os/romfs.c $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -Iguest/os -c $< -o $@
+
+$(BUILD_DIR)/os_elf_load.o: guest/os/elf_load.c $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -Iguest/os -c $< -o $@
+
+$(BUILD_DIR)/os_kernel.o: guest/os/kernel.c $(KERNEL_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -Iguest/os -c $< -o $@
+
+$(BUILD_DIR)/fault_demo.o: guest/apps/fault_demo/main.c guest/common/libc.h guest/common/gfx.h guest/common/syscall.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
 $(KERN_SMOKE_ELF): $(KERN_SMOKE_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
@@ -123,6 +170,12 @@ $(M2_DEMO_ELF): $(M2_DEMO_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(B
 
 $(M2_BENCH_ELF): $(M2_BENCH_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M2_BENCH_OBJS) -o $@
+
+$(KERNEL_ELF): $(KERNEL_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(KERNEL_OBJS) -o $@
+
+$(FAULT_DEMO_ELF): $(FAULT_DEMO_OBJS) guest/common/link_user.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_USER) $(FAULT_DEMO_OBJS) -o $@
 
 dump: $(M0_ELFS)
 	$(OBJDUMP) -d $(KERN_SMOKE_ELF)
@@ -211,9 +264,15 @@ run-m2: $(EMU_BIN) $(M2_DEMO_ELF)
 bench-m2: $(EMU_BIN) $(M2_BENCH_ELF)
 	./$(EMU_BIN) --headless --stats $(M2_BENCH_ELF)
 
+check-m3: $(EMU_BIN) $(M3_ELFS) $(KERN_SMOKE_ELF)
+	./scripts/regress/run_m3.sh
+
+run-m3: $(EMU_BIN) $(M3_ELFS)
+	./$(EMU_BIN) -r $(FAULT_DEMO_ELF) $(KERNEL_ELF)
+
 FORCE:
 
-test: check-m0 check-m1 check-m2
+test: check-m0 check-m1 check-m2 check-m3
 
 clean:
 	rm -rf $(BUILD_DIR)

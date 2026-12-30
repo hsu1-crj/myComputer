@@ -1,10 +1,14 @@
 /*
- * dev_sdl.c - SDL2 display / keyboard / host-timer / headless backend (pure C11).
+ * dev_sdl.c - SDL2 display / keyboard / mouse / host-timer / headless backend
+ *             (pure C11).
  *
  * - Video is initialised lazily (first dev_sdl_ensure_video() or a non-headless
  *   dev_sdl_present()), so CLI-only runs never open a window.
  * - Build with -DMYCOMPUTER_NO_SDL (make EMU_NO_SDL=1) for a window-less build:
- *   timer, keyboard FIFO, scripted key injection and PPM dumping still work.
+ *   timer, keyboard FIFO, mouse getters, scripted key injection and PPM dumping
+ *   still work cleanly.
+ * - Mouse events outside [0, FB_WIDTH) x [0, FB_HEIGHT) are filtered out per
+ *   docs/memory_map.md section 3.
  * - No POSIX-only APIs; binary files use "wb".
  */
 #include "dev_sdl.h"
@@ -34,6 +38,10 @@ struct DevSdl {
     uint32_t fifo[KBD_FIFO_CAP];
     uint32_t fifo_head;
     uint32_t fifo_count;
+
+    /* mouse state (filtered to main display 0..FB_WIDTH-1, 0..FB_HEIGHT-1) */
+    uint32_t mouse_xy;
+    uint32_t mouse_btn;
 
     /* scripted key injection */
     uint16_t *inject;
@@ -71,6 +79,24 @@ static char *copy_string(const char *s) {
     return p;
 }
 
+static unsigned char ascii_tolower(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return (unsigned char)(c - 'A' + 'a');
+    }
+    return c;
+}
+
+static bool token_eq_ci(const char *name, const char *b, size_t len) {
+    size_t i = 0;
+    while (i < len && name[i] != '\0') {
+        if ((unsigned char)name[i] != ascii_tolower((unsigned char)b[i])) {
+            return false;
+        }
+        i++;
+    }
+    return i == len && name[i] == '\0';
+}
+
 /* Parse one inject token [b, e) into a keycode; returns 0 if unknown. */
 static uint16_t parse_key_token(const char *b, const char *e) {
     static const struct {
@@ -89,7 +115,7 @@ static uint16_t parse_key_token(const char *b, const char *e) {
         return (uint16_t)(unsigned char)b[0];
     }
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (strlen(names[i].name) == len && memcmp(names[i].name, b, len) == 0) {
+        if (token_eq_ci(names[i].name, b, len)) {
             return names[i].code;
         }
     }
@@ -124,7 +150,7 @@ static void parse_inject_keys(DevSdl *dev, const char *spec) {
 }
 
 /* ------------------------------------------------------------------ */
-/* public API: lifecycle, timer, keyboard FIFO                          */
+/* public API: lifecycle, timer, keyboard FIFO, mouse                   */
 /* ------------------------------------------------------------------ */
 
 DevSdl *dev_sdl_create(const DevSdlConfig *cfg) {
@@ -217,6 +243,14 @@ uint32_t dev_sdl_kbd_pop(DevSdl *dev) {
     dev->fifo_head = (dev->fifo_head + 1) % KBD_FIFO_CAP;
     dev->fifo_count--;
     return ev;
+}
+
+uint32_t dev_sdl_mouse_xy(const DevSdl *dev) {
+    return dev == NULL ? 0u : dev->mouse_xy;
+}
+
+uint32_t dev_sdl_mouse_btn(const DevSdl *dev) {
+    return dev == NULL ? 0u : dev->mouse_btn;
 }
 
 uint64_t dev_sdl_present_count(const DevSdl *dev) {
@@ -348,6 +382,15 @@ static uint32_t map_key(SDL_Keycode sym, Uint16 mod) {
     return 0;
 }
 
+static uint32_t map_mouse_btn(Uint8 button) {
+    switch (button) {
+    case SDL_BUTTON_LEFT:   return MOUSE_BTN_LEFT;
+    case SDL_BUTTON_RIGHT:  return MOUSE_BTN_RIGHT;
+    case SDL_BUTTON_MIDDLE: return MOUSE_BTN_MIDDLE;
+    default:                return 0u;
+    }
+}
+
 bool dev_sdl_poll_events(DevSdl *dev) {
     if (dev == NULL || !dev->video_ready) {
         return false;
@@ -367,6 +410,29 @@ bool dev_sdl_poll_events(DevSdl *dev) {
                     e |= KBD_DOWN_BIT;
                 }
                 (void)dev_sdl_kbd_push(dev, e);
+            }
+            break;
+        }
+        case SDL_MOUSEMOTION:
+            if (ev.motion.x >= 0 && ev.motion.x < FB_WIDTH &&
+                ev.motion.y >= 0 && ev.motion.y < FB_HEIGHT) {
+                dev->mouse_xy = ((uint32_t)ev.motion.y << 16) | (uint32_t)ev.motion.x;
+            }
+            break;
+        case SDL_MOUSEBUTTONDOWN: {
+            uint32_t mask = map_mouse_btn(ev.button.button);
+            if (mask != 0u &&
+                ev.button.x >= 0 && ev.button.x < FB_WIDTH &&
+                ev.button.y >= 0 && ev.button.y < FB_HEIGHT) {
+                dev->mouse_xy = ((uint32_t)ev.button.y << 16) | (uint32_t)ev.button.x;
+                dev->mouse_btn |= mask;
+            }
+            break;
+        }
+        case SDL_MOUSEBUTTONUP: {
+            uint32_t mask = map_mouse_btn(ev.button.button);
+            if (mask != 0u) {
+                dev->mouse_btn &= ~mask;
             }
             break;
         }
