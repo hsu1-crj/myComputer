@@ -1,0 +1,21 @@
+[project]
+name = "mycomputer-tools"
+version = "0.1.0"
+description = "Slide packing, Tiny CNN training/quantization, and integer reference inference tools for MyComputer"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy",
+    "pillow",
+    "pymupdf",
+    "torch",
+    "torchvision",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]

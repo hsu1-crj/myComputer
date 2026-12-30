@@ -8,6 +8,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "stats.h"
+
 #define KBD_FIFO_CAP 64u
 
 typedef struct DevSdl DevSdl;
@@ -43,5 +45,11 @@ void     dev_sdl_ensure_video(DevSdl *dev);
 bool     dev_sdl_dump_ppm(const uint8_t *fb_rgba, const char *path);
 
 uint64_t dev_sdl_present_count(const DevSdl *dev);
+
+/* Push a fresh telemetry snapshot for the M4 sidebar (safe when headless). */
+void     dev_sdl_set_stats(DevSdl *dev, const EmuStatsSnapshot *snap);
+
+/* True when the M4 stats sidebar is currently shown in the SDL2 window. */
+bool     dev_sdl_sidebar_open(const DevSdl *dev);
 
 #endif /* EMU_DEV_SDL_H */

@@ -381,6 +381,7 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
      * Fast path: when mie.MTIE == 0, avoids touching bus->clint completely.
      */
     if (csr_timer_irq_pending(&cpu->csr, &bus->clint)) {
+        cpu->timer_irq_count++;
         cpu->pc = csr_enter_trap(&cpu->csr, CAUSE_IRQ_M_TIMER, cpu->pc, 0u);
         return true;
     }
@@ -682,6 +683,9 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
         if (funct3 == 0u) {
             if (insn == INSN_ECALL) {
                 uint32_t ecause = (priv == PRIV_M) ? CAUSE_ECALL_M : CAUSE_ECALL_U;
+                if (ecause == CAUSE_ECALL_U) {
+                    cpu->syscall_count++;
+                }
                 return cpu_raise_exception(cpu, ecause, pc, 0u);
             }
             if (insn == INSN_EBREAK) {
@@ -756,8 +760,29 @@ bool cpu_step(Cpu *cpu, Bus *bus) {
     return cpu_step_inline(cpu, bus, cpu->itrace_enabled);
 }
 
+/* Push a telemetry snapshot to the host SDL2 sidebar (M4). */
+static void cpu_push_stats(Cpu *cpu, Bus *bus, uint64_t run_t0_us) {
+    if (bus->dev == NULL) {
+        return;
+    }
+    EmuStatsSnapshot snap;
+    uint64_t now_us = dev_sdl_time_us(bus->dev);
+    uint64_t elapsed = (now_us >= run_t0_us) ? (now_us - run_t0_us) : 0u;
+    snap.pc = cpu->pc;
+    snap.priv = cpu->csr.priv;
+    snap.instret = cpu->instret;
+    snap.mcycle = cpu->csr.mcycle;
+    snap.syscalls = cpu->syscall_count;
+    snap.timer_irqs = cpu->timer_irq_count;
+    snap.presents = dev_sdl_present_count(bus->dev);
+    snap.elapsed_us = elapsed;
+    snap.mips = (elapsed > 0u) ? ((double)cpu->instret / (double)elapsed) : 0.0;
+    dev_sdl_set_stats(bus->dev, &snap);
+}
+
 void cpu_run(Cpu *cpu, Bus *bus, uint64_t max_insts) {
     uint64_t total_steps = 0u;
+    uint64_t run_t0_us = dev_sdl_time_us(bus != NULL ? bus->dev : NULL);
 
     while (!cpu->halted) {
         if (max_insts > 0u &&
@@ -808,8 +833,12 @@ void cpu_run(Cpu *cpu, Bus *bus, uint64_t max_insts) {
             cpu->halted = true;
             cpu->stop_reason = CPU_STOP_QUIT;
             cpu->exit_code = 0;
+            cpu_push_stats(cpu, bus, run_t0_us);
             return;
         }
+
+        /* Refresh host sidebar telemetry once per batch (M4). */
+        cpu_push_stats(cpu, bus, run_t0_us);
     }
 }
 

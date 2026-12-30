@@ -60,8 +60,22 @@ struct DevSdl {
     bool video_ready;
     bool video_failed;
     bool quit_latched; /* SDL_QUIT seen inside present(); reported by next poll */
+
+    /* M4 stats sidebar */
+    bool sidebar_open;
+    bool stats_valid;
+    EmuStatsSnapshot stats;
+    uint8_t sidebar_rgba[SIDEBAR_BUF_SIZE];
+    SDL_Texture *sidebar_tex;
+    uint8_t last_fb[FB_WIDTH * FB_HEIGHT * 4];
+    bool last_fb_valid;
+    uint64_t last_sidebar_us;
 #endif
 };
+
+#ifndef MYCOMPUTER_NO_SDL
+static void sidebar_tick(DevSdl *dev, bool force);
+#endif
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                              */
@@ -188,6 +202,10 @@ void dev_sdl_destroy(DevSdl *dev) {
     if (dev->texture != NULL) {
         SDL_DestroyTexture(dev->texture);
     }
+    if (dev->sidebar_tex != NULL) {
+        SDL_DestroyTexture(dev->sidebar_tex);
+        dev->sidebar_tex = NULL;
+    }
     if (dev->renderer != NULL) {
         SDL_DestroyRenderer(dev->renderer);
     }
@@ -257,6 +275,29 @@ uint64_t dev_sdl_present_count(const DevSdl *dev) {
     return dev == NULL ? 0 : dev->present_count;
 }
 
+void dev_sdl_set_stats(DevSdl *dev, const EmuStatsSnapshot *snap) {
+#ifdef MYCOMPUTER_NO_SDL
+    (void)dev;
+    (void)snap;
+#else
+    if (dev == NULL || snap == NULL) {
+        return;
+    }
+    dev->stats = *snap;
+    dev->stats_valid = true;
+    sidebar_tick(dev, false);
+#endif
+}
+
+bool dev_sdl_sidebar_open(const DevSdl *dev) {
+#ifdef MYCOMPUTER_NO_SDL
+    (void)dev;
+    return false;
+#else
+    return dev != NULL && dev->sidebar_open;
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* PPM dump                                                             */
 /* ------------------------------------------------------------------ */
@@ -290,6 +331,51 @@ bool dev_sdl_dump_ppm(const uint8_t *fb_rgba, const char *path) {
 /* SDL video / events                                                   */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* M4 sidebar helpers (real SDL2 build only)                            */
+/* ------------------------------------------------------------------ */
+
+#ifndef MYCOMPUTER_NO_SDL
+
+static void refresh_sidebar(DevSdl *dev) {
+    if (dev->stats_valid) {
+        emu_stats_render_sidebar(dev->sidebar_rgba, &dev->stats);
+    }
+}
+
+static void composite_present(DevSdl *dev) {
+    if (!dev->video_ready || !dev->last_fb_valid) {
+        return;
+    }
+    SDL_Rect main_rect = {0, 0, FB_WIDTH, FB_HEIGHT};
+    SDL_UpdateTexture(dev->texture, NULL, dev->last_fb, FB_WIDTH * 4);
+    SDL_RenderClear(dev->renderer);
+    SDL_RenderCopy(dev->renderer, dev->texture, NULL, &main_rect);
+    if (dev->sidebar_open && dev->stats_valid && dev->sidebar_tex != NULL) {
+        SDL_Rect side_rect = {FB_WIDTH, 0, SIDEBAR_WIDTH, SIDEBAR_HEIGHT};
+        SDL_UpdateTexture(dev->sidebar_tex, NULL, dev->sidebar_rgba,
+                          SIDEBAR_WIDTH * 4);
+        SDL_RenderCopy(dev->renderer, dev->sidebar_tex, NULL, &side_rect);
+    }
+    SDL_RenderPresent(dev->renderer);
+}
+
+/* Throttled sidebar refresh; force=true bypasses the 50ms interval. */
+static void sidebar_tick(DevSdl *dev, bool force) {
+    if (!dev->video_ready || !dev->sidebar_open || !dev->stats_valid) {
+        return;
+    }
+    uint64_t now_us = dev_sdl_time_us(dev);
+    if (!force && dev->last_sidebar_us != 0u &&
+        now_us - dev->last_sidebar_us < 50000u) {
+        return;
+    }
+    dev->last_sidebar_us = now_us;
+    refresh_sidebar(dev);
+    composite_present(dev);
+}
+
+#endif /* !MYCOMPUTER_NO_SDL */
 #ifdef MYCOMPUTER_NO_SDL
 
 void dev_sdl_ensure_video(DevSdl *dev) { (void)dev; }
@@ -326,6 +412,11 @@ void dev_sdl_ensure_video(DevSdl *dev) {
     if (dev->renderer != NULL) {
         dev->texture = SDL_CreateTexture(dev->renderer, SDL_PIXELFORMAT_ABGR8888,
                                          SDL_TEXTUREACCESS_STREAMING, FB_WIDTH, FB_HEIGHT);
+    }
+    if (dev->renderer != NULL && dev->sidebar_tex == NULL) {
+        dev->sidebar_tex = SDL_CreateTexture(dev->renderer, SDL_PIXELFORMAT_ABGR8888,
+                                             SDL_TEXTUREACCESS_STREAMING,
+                                             SIDEBAR_WIDTH, SIDEBAR_HEIGHT);
     }
     if (dev->texture == NULL) {
         fprintf(stderr, "dev_sdl: window/renderer/texture creation failed: %s\n", SDL_GetError());
@@ -402,6 +493,17 @@ bool dev_sdl_poll_events(DevSdl *dev) {
             dev->quit_latched = true;
             break;
         case SDL_KEYDOWN:
+            if (ev.key.keysym.sym == SDLK_F1) {
+                /* Host-only hotkey: never reaches the guest keyboard FIFO. */
+                dev->sidebar_open = !dev->sidebar_open;
+                if (dev->window != NULL) {
+                    int w = dev->sidebar_open ? (FB_WIDTH + SIDEBAR_WIDTH) : FB_WIDTH;
+                    SDL_SetWindowSize(dev->window, w, FB_HEIGHT);
+                }
+                sidebar_tick(dev, true);
+                break;
+            }
+            /* fall through: ordinary key */
         case SDL_KEYUP: {
             uint32_t code = map_key(ev.key.keysym.sym, ev.key.keysym.mod);
             if (code != 0) {
@@ -440,6 +542,7 @@ bool dev_sdl_poll_events(DevSdl *dev) {
             break;
         }
     }
+    sidebar_tick(dev, false);
     return dev->quit_latched;
 }
 
@@ -448,10 +551,9 @@ static void render_frame(DevSdl *dev, const uint8_t *fb_rgba) {
     if (!dev->video_ready) {
         return;
     }
-    SDL_UpdateTexture(dev->texture, NULL, fb_rgba, FB_WIDTH * 4);
-    SDL_RenderClear(dev->renderer);
-    SDL_RenderCopy(dev->renderer, dev->texture, NULL, NULL);
-    SDL_RenderPresent(dev->renderer);
+    memcpy(dev->last_fb, fb_rgba, FB_WIDTH * FB_HEIGHT * 4);
+    dev->last_fb_valid = true;
+    composite_present(dev);
 }
 
 #endif /* MYCOMPUTER_NO_SDL */

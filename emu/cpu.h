@@ -33,6 +33,8 @@ typedef struct {
     uint32_t      x[32];
     uint32_t      pc;
     uint64_t      instret;
+    uint64_t      syscall_count;   /* ECALL from U-mode (guest syscalls) */
+    uint64_t      timer_irq_count; /* M-mode timer interrupts taken      */
     CsrFile       csr;
 
     bool          halted;
