@@ -43,10 +43,22 @@
 #define CSR_MCAUSE    0x342u
 #define CSR_MTVAL     0x343u
 #define CSR_MIP       0x344u
+/* mcycle / minstret: with the M5 in-order core cycle model disabled (default,
+ * legacy behaviour) mcycle simply tracks minstret (1 cycle per instruction).
+ * With `--cpi-model` enabled, mcycle accumulates the estimated cycle cost of
+ * each retiring instruction (see CPI_* constants in cpu.h). */
 #define CSR_MCYCLE    0xB00u
 #define CSR_MINSTRET  0xB02u
 #define CSR_MCYCLEH   0xB80u
 #define CSR_MINSTRETH 0xB82u
+/* Retired load/store counters (M5, read-only, emulator-maintained): mirrored
+ * from the CPU's retirement path so both the --stats sidebar and the guest
+ * (SYS_GET_PERF / direct CSR reads in kernel-mode benches) see the same
+ * totals, in every cycle-model mode. */
+#define CSR_MLOADS    0xB04u
+#define CSR_MSTORES   0xB05u
+#define CSR_MLOADSH   0xB84u
+#define CSR_MSTORESH  0xB85u
 #define CSR_MVENDORID 0xF11u
 #define CSR_MARCHID   0xF12u
 #define CSR_MIMPID    0xF13u
@@ -75,6 +87,8 @@ typedef struct {
     uint32_t mcause;
     uint32_t mtval;
     uint64_t mcycle;
+    uint64_t retired_loads;  /* retired loads, all cycle-model modes (0xB04)  */
+    uint64_t retired_stores; /* retired stores, all cycle-model modes (0xB05) */
     uint64_t minstret;
 } CsrFile;
 

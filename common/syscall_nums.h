@@ -30,9 +30,11 @@
 typedef struct {
     uint64_t instret; /* retired instructions (minstret/minstreth) */
     uint64_t cycle;   /* estimated cycles (mcycle/mcycleh)         */
+    uint64_t loads;   /* retired loads (mloads/mloadsh, M5)        */
+    uint64_t stores;  /* retired stores (mstores/mstoresh, M5)     */
 } perf_counters_t;
 
-_Static_assert(sizeof(perf_counters_t) == 16, "perf_counters_t must be 16 bytes");
+_Static_assert(sizeof(perf_counters_t) == 32, "perf_counters_t must be 32 bytes");
 #endif /* __ASSEMBLER__ */
 
 #endif /* COMMON_SYSCALL_NUMS_H */

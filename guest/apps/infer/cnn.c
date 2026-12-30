@@ -23,6 +23,143 @@ static _Alignas(4) int8_t g_im2col_buf[CNN_IM2COL_CAP];
 static _Alignas(4) int8_t g_act_a[CNN_ACT_CAP];
 static _Alignas(4) int8_t g_act_b[CNN_ACT_CAP];
 
+/* ------------------------------------------------------------------ */
+/* M5-A1 GEMM kernel variants (sw_base / vdot4 / vdot4a)               */
+/* ------------------------------------------------------------------ */
+
+/* Worst-case packed weight footprint over the model contract:
+ *   Conv1 16x12 = 192, Conv2 32x144 = 4608, Linear 10x1568 = 15680 bytes. */
+#define CNN_WPACK_CAP 16384u
+static _Alignas(4) uint32_t g_wpack[CNN_WPACK_CAP / 4u];
+
+static cnn_kernel_t g_kernel = CNN_KERNEL_SW_BASE;
+
+void cnn_set_kernel(cnn_kernel_t k) {
+    g_kernel = (k < CNN_KERNEL_COUNT) ? k : CNN_KERNEL_SW_BASE;
+}
+
+cnn_kernel_t cnn_get_kernel(void) {
+    return g_kernel;
+}
+
+const char *cnn_kernel_name(cnn_kernel_t k) {
+    static const char *const names[CNN_KERNEL_COUNT] = {
+        "sw_base", "vdot4", "vdot4a"
+    };
+    return (k < CNN_KERNEL_COUNT) ? names[k] : "invalid";
+}
+
+/* Custom-0 INT8 dot-product encodings (M5). Both operands hold four int8
+ * lanes in little-endian byte order; the result is the 32-bit sum of the
+ * four signed 8x8 products (plus the old rd for the destructive form). */
+static inline uint32_t ld_word32(const int8_t *p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4u);
+    return v;
+}
+
+static inline int32_t vdot4_insn(int32_t a, int32_t b) {
+    int32_t rd;
+    __asm__ volatile (".insn r 0x0B, 0, 0x00, %0, %1, %2"
+                      : "=r"(rd) : "r"(a), "r"(b));
+    return rd;
+}
+
+static inline int32_t vdot4a_insn(int32_t acc, int32_t a, int32_t b) {
+    __asm__ volatile (".insn r 0x0B, 1, 0x00, %0, %1, %2"
+                      : "+r"(acc) : "r"(a), "r"(b));
+    return acc;
+}
+
+static inline int32_t wbyte(uint32_t w, unsigned shift) {
+    return (int32_t)(int8_t)(uint8_t)((w >> shift) & 0xFFu);
+}
+
+/* Pre-pack a weight matrix [oc_count, k_pad] int8 into little-endian
+ * 4xint8 words. Returns the static packed buffer (k_pad is a multiple
+ * of 4, enforced by cnn_validate). */
+static const uint32_t *pack_weights(const int8_t *w, uint32_t word_count) {
+    for (uint32_t i = 0u; i < word_count; i++) {
+        const int8_t *src = w + i * 4u;
+        g_wpack[i] = (uint32_t)(uint8_t)src[0] |
+                     ((uint32_t)(uint8_t)src[1] << 8u) |
+                     ((uint32_t)(uint8_t)src[2] << 16u) |
+                     ((uint32_t)(uint8_t)src[3] << 24u);
+    }
+    return g_wpack;
+}
+
+/* sw_base: optimized pure-software RV32IM baseline. >=4-way loop unroll
+ * (16 int8 MACs per iteration via four pre-packed weight words), no naive
+ * triple loop. */
+/* noinline so each variant's code size can be measured separately in the
+ * M5-A1 report (llvm-nm symbol sizes); the GEMM loop calls them indirectly
+ * through the runtime kernel selector anyway. */
+__attribute__((noinline)) static int32_t dot_sw_base(const int8_t *a_row,
+                                                     const uint32_t *wp,
+                           uint32_t k_words) {
+    int32_t acc = 0;
+    uint32_t k = 0u;
+    for (; k + 4u <= k_words; k += 4u) {
+        const uint32_t a0 = ld_word32(a_row + (k + 0u) * 4u);
+        const uint32_t a1 = ld_word32(a_row + (k + 1u) * 4u);
+        const uint32_t a2 = ld_word32(a_row + (k + 2u) * 4u);
+        const uint32_t a3 = ld_word32(a_row + (k + 3u) * 4u);
+        const uint32_t w0 = wp[k + 0u];
+        const uint32_t w1 = wp[k + 1u];
+        const uint32_t w2 = wp[k + 2u];
+        const uint32_t w3 = wp[k + 3u];
+        acc += (int32_t)(int8_t)(uint8_t)(a0 & 0xFFu)         * wbyte(w0, 0u) +
+               (int32_t)(int8_t)(uint8_t)((a0 >> 8u) & 0xFFu)  * wbyte(w0, 8u) +
+               (int32_t)(int8_t)(uint8_t)((a0 >> 16u) & 0xFFu) * wbyte(w0, 16u) +
+               (int32_t)(int8_t)(uint8_t)((a0 >> 24u) & 0xFFu) * wbyte(w0, 24u);
+        acc += (int32_t)(int8_t)(uint8_t)(a1 & 0xFFu)         * wbyte(w1, 0u) +
+               (int32_t)(int8_t)(uint8_t)((a1 >> 8u) & 0xFFu)  * wbyte(w1, 8u) +
+               (int32_t)(int8_t)(uint8_t)((a1 >> 16u) & 0xFFu) * wbyte(w1, 16u) +
+               (int32_t)(int8_t)(uint8_t)((a1 >> 24u) & 0xFFu) * wbyte(w1, 24u);
+        acc += (int32_t)(int8_t)(uint8_t)(a2 & 0xFFu)         * wbyte(w2, 0u) +
+               (int32_t)(int8_t)(uint8_t)((a2 >> 8u) & 0xFFu)  * wbyte(w2, 8u) +
+               (int32_t)(int8_t)(uint8_t)((a2 >> 16u) & 0xFFu) * wbyte(w2, 16u) +
+               (int32_t)(int8_t)(uint8_t)((a2 >> 24u) & 0xFFu) * wbyte(w2, 24u);
+        acc += (int32_t)(int8_t)(uint8_t)(a3 & 0xFFu)         * wbyte(w3, 0u) +
+               (int32_t)(int8_t)(uint8_t)((a3 >> 8u) & 0xFFu)  * wbyte(w3, 8u) +
+               (int32_t)(int8_t)(uint8_t)((a3 >> 16u) & 0xFFu) * wbyte(w3, 16u) +
+               (int32_t)(int8_t)(uint8_t)((a3 >> 24u) & 0xFFu) * wbyte(w3, 24u);
+    }
+    /* Tail: k_pad is a multiple of 4 but k_words need not be of 4. */
+    for (; k < k_words; k++) {
+        const uint32_t a0 = ld_word32(a_row + k * 4u);
+        const uint32_t w0 = wp[k];
+        acc += (int32_t)(int8_t)(uint8_t)(a0 & 0xFFu)         * wbyte(w0, 0u) +
+               (int32_t)(int8_t)(uint8_t)((a0 >> 8u) & 0xFFu)  * wbyte(w0, 8u) +
+               (int32_t)(int8_t)(uint8_t)((a0 >> 16u) & 0xFFu) * wbyte(w0, 16u) +
+               (int32_t)(int8_t)(uint8_t)((a0 >> 24u) & 0xFFu) * wbyte(w0, 24u);
+    }
+    return acc;
+}
+
+__attribute__((noinline)) static int32_t dot_vdot4(const int8_t *a_row,
+                                                   const uint32_t *wp,
+                         uint32_t k_words) {
+    int32_t acc = 0;
+    for (uint32_t k = 0u; k < k_words; k++) {
+        acc += vdot4_insn((int32_t)ld_word32(a_row + k * 4u),
+                          (int32_t)wp[k]);
+    }
+    return acc;
+}
+
+__attribute__((noinline)) static int32_t dot_vdot4a(const int8_t *a_row,
+                                                    const uint32_t *wp,
+                          uint32_t k_words) {
+    int32_t acc = 0;
+    for (uint32_t k = 0u; k < k_words; k++) {
+        acc = vdot4a_insn(acc, (int32_t)ld_word32(a_row + k * 4u),
+                          (int32_t)wp[k]);
+    }
+    return acc;
+}
+
 static inline int8_t requantize_i32_to_i8(int32_t acc, int32_t m0,
                                           int32_t rshift, int32_t zp_out,
                                           int32_t qmin) {
@@ -237,24 +374,35 @@ static void im2col_i8(const int8_t *in, int8_t *col,
     }
 }
 
-/* INT8 GEMM (A[M, K_pad] x W[OC, K_pad]^T) + folded bias + requantize. */
+/* INT8 GEMM (A[M, K_pad] x W[OC, K_pad]^T) + folded bias + requantize.
+ * The inner dot-product kernel is selected at runtime via cnn_set_kernel();
+ * all variants are bit-exact against each other. */
 static void gemm_i8(const int8_t *a, const int8_t *w,
                     const int32_t *bias, const int32_t *m0,
                     const int32_t *rshift, int8_t *out,
                     uint32_t m, uint32_t oc_count, uint32_t k_pad,
                     int32_t zp_out, int32_t qmin) {
+    const uint32_t k_words = k_pad / 4u;
+    const uint32_t *wp = pack_weights(w, oc_count * k_words);
+
     for (uint32_t row = 0u; row < m; row++) {
         const int8_t *a_row = a + row * k_pad;
         int8_t *y_row = out + row * oc_count;
         for (uint32_t oc = 0u; oc < oc_count; oc++) {
-            const int8_t *w_row = w + oc * k_pad;
-            int32_t acc = bias[oc];
-            for (uint32_t k = 0u; k < k_pad; k += 4u) {
-                acc += (int32_t)a_row[k + 0u] * (int32_t)w_row[k + 0u] +
-                       (int32_t)a_row[k + 1u] * (int32_t)w_row[k + 1u] +
-                       (int32_t)a_row[k + 2u] * (int32_t)w_row[k + 2u] +
-                       (int32_t)a_row[k + 3u] * (int32_t)w_row[k + 3u];
+            const uint32_t *w_row = wp + oc * k_words;
+            int32_t acc;
+            switch (g_kernel) {
+            case CNN_KERNEL_VDOT4:
+                acc = dot_vdot4(a_row, w_row, k_words);
+                break;
+            case CNN_KERNEL_VDOT4A:
+                acc = dot_vdot4a(a_row, w_row, k_words);
+                break;
+            default:
+                acc = dot_sw_base(a_row, w_row, k_words);
+                break;
             }
+            acc += bias[oc];
             y_row[oc] = requantize_i32_to_i8(acc, m0[oc], rshift[oc], zp_out, qmin);
         }
     }

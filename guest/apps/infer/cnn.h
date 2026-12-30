@@ -21,6 +21,20 @@
 #define CNN_INPUT_SIZE   (CNN_INPUT_H * CNN_INPUT_W)
 #define CNN_NUM_CLASSES  10u
 
+/* M5-A1 GEMM inner-kernel variants (all bit-exact against each other):
+ *   CNN_KERNEL_SW_BASE : optimized pure-software RV32IM baseline
+ *                        (>=4-way loop unroll + weights pre-packed as
+ *                        4xint8 little-endian words; no naive triple loop)
+ *   CNN_KERNEL_VDOT4   : custom-0 .insn r 0x0B,0,0x00 + external add
+ *   CNN_KERNEL_VDOT4A  : custom-0 .insn r 0x0B,1,0x00 destructive accumulate
+ * Default is CNN_KERNEL_SW_BASE, so infer.elf behaviour is unchanged. */
+typedef enum {
+    CNN_KERNEL_SW_BASE = 0,
+    CNN_KERNEL_VDOT4   = 1,
+    CNN_KERNEL_VDOT4A  = 2,
+    CNN_KERNEL_COUNT   = 3
+} cnn_kernel_t;
+
 typedef struct {
     int8_t   logits[CNN_NUM_CLASSES];
     uint16_t probs_permille[CNN_NUM_CLASSES]; /* 0..1000 */
@@ -34,6 +48,11 @@ typedef struct {
 /* Validate model.bin header, layer descriptors, alignment, and bounds.
  * Returns 0 on success, negative error code on failure. */
 int cnn_validate(const void *model_ptr, uint32_t model_size);
+
+/* Select the GEMM inner-kernel variant used by cnn_infer() (default SW_BASE). */
+void cnn_set_kernel(cnn_kernel_t k);
+cnn_kernel_t cnn_get_kernel(void);
+const char *cnn_kernel_name(cnn_kernel_t k);
 
 /* Execute INT8 Tiny CNN forward pass on a 28x28 uint8_t grayscale image.
  * Caller must have validated model_ptr with cnn_validate().

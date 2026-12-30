@@ -43,7 +43,7 @@
 | `4` | `SYS_READ_KEY` | `(void)` | 32 位事件值 | 非阻塞读取一次 `KBD_EVENT`：`0` 为队列空，否则 `bit31` 按下/抬起 + 低 16 位键码 |
 | `5` | `SYS_READ_MOUSE` | `(uint32_t *out_xy, uint32_t *out_btn)` | `0` 或 `-EFAULT` | 读取 `MOUSE_XY` 与 `MOUSE_BTN` 写入用户缓冲（任一指针可为 `NULL` 表示不关心） |
 | `6` | `SYS_GET_TIME` | `(uint64_t *out_us)` | `0` 或 `-EFAULT` | 读取 64 位 `HOST_TIME`（宿主机微秒数），**仅用于 UI 节拍** |
-| `7` | `SYS_GET_PERF` | `(perf_counters_t *out)` | `0` 或 `-EFAULT` | 读取 64 位 `minstret` 与 64 位 `mcycle`（用于界面展示与 M5 实验采集） |
+| `7` | `SYS_GET_PERF` | `(perf_counters_t *out)` | `0` 或 `-EFAULT` | 填 32 字节 `perf_counters_t`：64 位 `minstret`、64 位 `mcycle`、64 位 `mloads`、64 位 `mstores`（M5 实验采集；M4 之前只定义前两字段） |
 | `8` | `SYS_RES_FIND` | `(const char *name, uint32_t *out_addr, uint32_t *out_size)` | `0` 或 `-errno` | 在 RomFS 中按名查找资源，直接返回 `0x8100_0000` 内的**只读物理地址**与字节大小（零拷贝） |
 
 ### 关键结构体（`common/syscall_nums.h`）

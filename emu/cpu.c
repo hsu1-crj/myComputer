@@ -35,6 +35,12 @@ _Static_assert((CPU_ITRACE_RING_SIZE & (CPU_ITRACE_RING_SIZE - 1u)) == 0u,
 #define OPCODE_OP       0x33u
 #define OPCODE_MISC_MEM 0x0Fu
 #define OPCODE_SYSTEM   0x73u
+#define OPCODE_CUSTOM0  0x0Bu
+
+/* M5 custom-0 INT8 dot-product encodings (docs/memory_map.md section 8). */
+#define CUSTOM_FUNCT7_VDOT 0x00u
+#define CUSTOM_FUNCT3_VDOT  0x0u  /* vdot4  */
+#define CUSTOM_FUNCT3_VDOTA 0x1u  /* vdot4a */
 
 /* ---- SYSTEM fixed encodings ---- */
 #define INSN_ECALL      0x00000073u
@@ -152,8 +158,21 @@ static inline bool fast_load(Bus *bus, uint32_t priv, uint32_t addr,
     return bus_load(bus, priv, addr, size, val_out, mcause_out);
 }
 
-/*
- * Inline store fast path. Sets *mmio_hit_out = true when dispatched to bus_store
+/* Inline load fast path with optional D-cache probe. Stall cycles for a miss
+ * are accumulated into cpu->mem_stall_pending and charged by the retire tail. */
+static inline bool cached_load(Cpu *cpu, Bus *bus, uint32_t priv, uint32_t addr,
+                               uint32_t size, uint32_t *val_out,
+                               uint32_t *mcause_out) {
+    if (!fast_load(bus, priv, addr, size, val_out, mcause_out)) {
+        return false;
+    }
+    if (cpu->dcache != NULL) {
+        cpu->mem_stall_pending += dcache_access(cpu->dcache, addr, false);
+    }
+    return true;
+}
+
+/* Inline store fast path. Sets *mmio_hit_out = true when dispatched to bus_store
  * so callers only check bus->halted / bus->quit on device writes.
  */
 static inline bool fast_store(Bus *bus, uint32_t priv, uint32_t addr,
@@ -184,6 +203,19 @@ static inline bool fast_store(Bus *bus, uint32_t priv, uint32_t addr,
     }
     *mmio_hit_out = true;
     return bus_store(bus, priv, addr, size, val, mcause_out);
+}
+/* Store counterpart of cached_load; MMIO/device stores never reach the probe
+ * because dcache_access returns 0 for non-cacheable addresses. */
+static inline bool cached_store(Cpu *cpu, Bus *bus, uint32_t priv, uint32_t addr,
+                                uint32_t size, uint32_t val,
+                                uint32_t *mcause_out, bool *mmio_hit_out) {
+    if (!fast_store(bus, priv, addr, size, val, mcause_out, mmio_hit_out)) {
+        return false;
+    }
+    if (cpu->dcache != NULL) {
+        cpu->mem_stall_pending += dcache_access(cpu->dcache, addr, true);
+    }
+    return true;
 }
 
 /* ---- 6-format RISC-V immediate decoders ---- */
@@ -375,6 +407,56 @@ void cpu_init(Cpu *cpu, uint32_t reset_pc, bool itrace_enabled) {
     cpu->itrace_enabled = itrace_enabled;
 }
 
+void cpu_set_features(Cpu *cpu, bool cpi_model, bool custom_ext) {
+    cpu->cpi_model = cpi_model;
+    cpu->custom_ext = custom_ext;
+}
+
+void cpu_set_dcache(Cpu *cpu, DCache *dcache) {
+    cpu->dcache = dcache;
+    cpu->mem_stall_pending = 0u;
+}
+
+/*
+ * M5 in-order scalar core cycle cost of one retiring instruction.
+ * `taken` is true when the instruction redirected the PC (taken branch,
+ * jal, or jalr), which the static "always not-taken" predictor treats as a
+ * misprediction. When the cycle model is disabled every instruction costs
+ * exactly 1 cycle (legacy mcycle == minstret behaviour).
+ */
+static uint32_t cpu_cycle_cost(const Cpu *cpu, uint32_t insn, bool taken) {
+    if (!cpu->cpi_model) {
+        return 1u;
+    }
+    switch (insn & 0x7Fu) {
+    case OPCODE_LOAD:
+        return CPI_COST_LOAD; /* D-cache miss stalls accounted via dcache_access */
+    case OPCODE_STORE:
+        return CPI_COST_STORE;
+    case OPCODE_JAL:
+    case OPCODE_JALR:
+    case OPCODE_BRANCH:
+        return CPI_COST_ALU + (taken ? CPI_BRANCH_MISPREDICT_PENALTY : 0u);
+    case OPCODE_OP:
+        if (((insn >> 25) & 0x7Fu) == 0x01u) {
+            return (((insn >> 12) & 0x7u) < 4u) ? CPI_COST_MUL : CPI_COST_DIV;
+        }
+        return CPI_COST_ALU;
+    case OPCODE_SYSTEM:
+        return (((insn >> 12) & 0x7u) != 0u) ? CPI_COST_CSR : CPI_COST_ALU;
+    default:
+        return CPI_COST_ALU;
+    }
+}
+
+/* Accumulate one retiring instruction's cycles into mcycle, honouring an
+ * explicit guest mcycle write inside the same instruction (Zicsr side effect). */
+static void cpu_account_cycles(Cpu *cpu, bool wrote_mcycle, uint32_t cycles) {
+    if (!wrote_mcycle) {
+        cpu->csr.mcycle += cycles;
+    }
+}
+
 static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
     /*
      * Check pending M-mode timer interrupt before fetching the next instruction.
@@ -409,6 +491,10 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
     uint32_t next_pc = pc + 4u;
     bool wrote_mcycle = false;
     bool wrote_minstret = false;
+    /* True when this instruction redirects the PC: taken conditional branch,
+     * or any jal/jalr (static "always not-taken" predictor). Explicitly
+     * tracked — a jump target that happens to equal pc+4 is still taken. */
+    bool insn_taken = false;
 
     switch (opcode) {
     case OPCODE_LUI:
@@ -426,6 +512,7 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
         }
         cpu_set_reg(cpu, rd, pc + 4u);
         next_pc = target;
+        insn_taken = true;
         break;
     }
 
@@ -439,6 +526,7 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
         }
         cpu_set_reg(cpu, rd, pc + 4u);
         next_pc = target;
+        insn_taken = true; /* jalr is always a predicted-not-taken miss */
         break;
     }
 
@@ -455,6 +543,7 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
             return cpu_raise_exception(cpu, CAUSE_ILLEGAL_INSN, pc, insn);
         }
         if (taken) {
+            insn_taken = true;
             uint32_t target = pc + decode_imm_b(insn);
             if ((target & 3u) != 0u) {
                 return cpu_raise_exception(cpu, CAUSE_INSN_MISALIGNED, pc, target);
@@ -471,31 +560,31 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
 
         switch (funct3) {
         case 0u: /* LB */
-            if (!fast_load(bus, priv, addr, 1u, &raw, &cause)) {
+            if (!cached_load(cpu, bus, priv, addr, 1u, &raw, &cause)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             result = sext_u32(raw & 0xFFu, 8u);
             break;
         case 1u: /* LH */
-            if (!fast_load(bus, priv, addr, 2u, &raw, &cause)) {
+            if (!cached_load(cpu, bus, priv, addr, 2u, &raw, &cause)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             result = sext_u32(raw & 0xFFFFu, 16u);
             break;
         case 2u: /* LW */
-            if (!fast_load(bus, priv, addr, 4u, &raw, &cause)) {
+            if (!cached_load(cpu, bus, priv, addr, 4u, &raw, &cause)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             result = raw;
             break;
         case 4u: /* LBU */
-            if (!fast_load(bus, priv, addr, 1u, &raw, &cause)) {
+            if (!cached_load(cpu, bus, priv, addr, 1u, &raw, &cause)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             result = raw & 0xFFu;
             break;
         case 5u: /* LHU */
-            if (!fast_load(bus, priv, addr, 2u, &raw, &cause)) {
+            if (!cached_load(cpu, bus, priv, addr, 2u, &raw, &cause)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             result = raw & 0xFFFFu;
@@ -504,6 +593,7 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
             return cpu_raise_exception(cpu, CAUSE_ILLEGAL_INSN, pc, insn);
         }
         cpu_set_reg(cpu, rd, result);
+        cpu->csr.retired_loads++;
         break;
     }
 
@@ -513,17 +603,17 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
 
         switch (funct3) {
         case 0u: /* SB */
-            if (!fast_store(bus, priv, addr, 1u, v2, &cause, &mmio_hit)) {
+            if (!cached_store(cpu, bus, priv, addr, 1u, v2, &cause, &mmio_hit)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             break;
         case 1u: /* SH */
-            if (!fast_store(bus, priv, addr, 2u, v2, &cause, &mmio_hit)) {
+            if (!cached_store(cpu, bus, priv, addr, 2u, v2, &cause, &mmio_hit)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             break;
         case 2u: /* SW */
-            if (!fast_store(bus, priv, addr, 4u, v2, &cause, &mmio_hit)) {
+            if (!cached_store(cpu, bus, priv, addr, 4u, v2, &cause, &mmio_hit)) {
                 return cpu_raise_exception(cpu, cause, pc, addr);
             }
             break;
@@ -531,27 +621,20 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
             return cpu_raise_exception(cpu, CAUSE_ILLEGAL_INSN, pc, insn);
         }
 
+        cpu->csr.retired_stores++;
         if (mmio_hit) {
-            if (bus->halted) {
+            if (bus->halted || bus->quit) {
                 cpu->pc = next_pc;
                 cpu->instret++;
-                cpu->csr.mcycle++;
+                cpu_account_cycles(cpu, wrote_mcycle,
+                                   cpu_cycle_cost(cpu, insn, false) +
+                                       cpu->mem_stall_pending);
+                cpu->mem_stall_pending = 0u;
                 cpu->csr.minstret++;
                 clint_tick(&bus->clint);
                 cpu->halted = true;
-                cpu->stop_reason = CPU_STOP_HALT;
-                cpu->exit_code = bus->halt_code;
-                return false;
-            }
-            if (bus->quit) {
-                cpu->pc = next_pc;
-                cpu->instret++;
-                cpu->csr.mcycle++;
-                cpu->csr.minstret++;
-                clint_tick(&bus->clint);
-                cpu->halted = true;
-                cpu->stop_reason = CPU_STOP_QUIT;
-                cpu->exit_code = 0;
+                cpu->stop_reason = bus->halted ? CPU_STOP_HALT : CPU_STOP_QUIT;
+                cpu->exit_code = bus->halted ? bus->halt_code : 0;
                 return false;
             }
         }
@@ -679,6 +762,29 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
         }
         return cpu_raise_exception(cpu, CAUSE_ILLEGAL_INSN, pc, insn);
 
+    case OPCODE_CUSTOM0:
+        /* M5 custom-0 INT8 dot-product extension (default: disabled). */
+        if (!cpu->custom_ext || funct7 != CUSTOM_FUNCT7_VDOT ||
+            (funct3 != CUSTOM_FUNCT3_VDOT && funct3 != CUSTOM_FUNCT3_VDOTA)) {
+            return cpu_raise_exception(cpu, CAUSE_ILLEGAL_INSN, pc, insn);
+        }
+        {
+            /* Modulo-2^32 wraparound on unsigned arithmetic (RISC-V
+             * semantics); signed int32 overflow would be C11 UB. */
+            uint32_t udot = 0;
+            for (uint32_t k = 0; k < 4u; k++) {
+                unsigned shift = (unsigned)(k * 8u);
+                int32_t a = (int8_t)(uint8_t)(v1 >> shift);
+                int32_t b = (int8_t)(uint8_t)(v2 >> shift);
+                udot += (uint32_t)(a * b);
+            }
+            if (funct3 == CUSTOM_FUNCT3_VDOTA && rd != 0u) {
+                udot += cpu->x[rd];
+            }
+            cpu_set_reg(cpu, rd, udot);
+        }
+        break;
+
     case OPCODE_SYSTEM:
         if (funct3 == 0u) {
             if (insn == INSN_ECALL) {
@@ -693,7 +799,8 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
                     /* Preserve M1/M2 bare-metal EBREAK graceful halt. */
                     cpu->pc = next_pc;
                     cpu->instret++;
-                    cpu->csr.mcycle++;
+                    cpu_account_cycles(cpu, wrote_mcycle,
+                                       cpu_cycle_cost(cpu, insn, false));
                     cpu->csr.minstret++;
                     clint_tick(&bus->clint);
                     cpu->halted = true;
@@ -743,9 +850,10 @@ static inline bool cpu_step_inline(Cpu *cpu, Bus *bus, bool print_trace) {
 
     cpu->pc = next_pc;
     cpu->instret++;
-    if (!wrote_mcycle) {
-        cpu->csr.mcycle++;
-    }
+    cpu_account_cycles(cpu, wrote_mcycle,
+                       cpu_cycle_cost(cpu, insn, insn_taken) +
+                           cpu->mem_stall_pending);
+    cpu->mem_stall_pending = 0u;
     if (!wrote_minstret) {
         cpu->csr.minstret++;
     }

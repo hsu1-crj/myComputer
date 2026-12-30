@@ -9,10 +9,27 @@
 #include <stdio.h>
 
 #include "bus.h"
+#include "cache.h"
 #include "csr.h"
 
 #define CPU_ITRACE_RING_SIZE    32u
 #define CPU_EVENT_POLL_INTERVAL 16384u
+
+/*
+ * M5 in-order scalar core cycle model (SiFive E31 / Ibex class CPI profile).
+ * Enabled by the emulator CLI flag `--cpi-model`; when disabled mcycle simply
+ * counts retired instructions (legacy M1-M4 behaviour: mcycle == minstret).
+ */
+#define CPI_COST_ALU                    1u  /* ALU/logic/shift/LUI/AUIPC/fence  */
+#define CPI_COST_MUL                    3u  /* mul / mulh / mulhsu / mulhu      */
+#define CPI_COST_DIV                    32u /* div / divu / rem / remu          */
+#define CPI_COST_CSR                    2u  /* Zicsr access                     */
+#define CPI_COST_LOAD                   1u  /* base load latency                */
+#define CPI_COST_STORE                  1u  /* base store latency               */
+/* CPI_DCACHE_MISS_PENALTY moved to cache.h (Wave 2: L1 D-Cache model). */
+#define CPI_BRANCH_MISPREDICT_PENALTY   3u  /* static "always not-taken" predictor:
+                                               taken branches, jal and jalr all
+                                               count as mispredicted            */
 
 typedef struct {
     uint32_t pc;
@@ -37,6 +54,11 @@ typedef struct {
     uint64_t      timer_irq_count; /* M-mode timer interrupts taken      */
     CsrFile       csr;
 
+    bool          cpi_model;       /* M5 cycle model drives mcycle       */
+    bool          custom_ext;      /* M5 custom-0 vdot4/vdot4a enabled   */
+    DCache       *dcache;          /* optional L1 D-Cache model (NULL = off) */
+    uint32_t      mem_stall_pending; /* dcache stall cycles of current insn */
+
     bool          halted;
     CpuStopReason stop_reason;
     int           exit_code;
@@ -52,6 +74,14 @@ typedef struct {
 } Cpu;
 
 void cpu_init(Cpu *cpu, uint32_t reset_pc, bool itrace_enabled);
+
+/* Enable the M5 in-order cycle model and/or custom-0 INT8 dot-product
+ * extension. Call once after cpu_init (defaults: both disabled). */
+void cpu_set_features(Cpu *cpu, bool cpi_model, bool custom_ext);
+
+/* Attach an optional L1 D-Cache timing model (dcache may be NULL = disabled).
+ * Call once after cpu_init. */
+void cpu_set_dcache(Cpu *cpu, DCache *dcache);
 
 /* Execute a single instruction or trap. Returns false when CPU has halted/faulted/quit. */
 bool cpu_step(Cpu *cpu, Bus *bus);

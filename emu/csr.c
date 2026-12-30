@@ -25,6 +25,10 @@ static bool csr_is_implemented(uint32_t addr) {
     case CSR_MINSTRET:
     case CSR_MCYCLEH:
     case CSR_MINSTRETH:
+    case CSR_MLOADS:
+    case CSR_MSTORES:
+    case CSR_MLOADSH:
+    case CSR_MSTORESH:
     case CSR_MVENDORID:
     case CSR_MARCHID:
     case CSR_MIMPID:
@@ -50,6 +54,10 @@ static uint32_t csr_read_raw(const CsrFile *csr, const Clint *clint, uint32_t ad
     case CSR_MCYCLEH:   return (uint32_t)(csr->mcycle >> 32);
     case CSR_MINSTRET:  return (uint32_t)(csr->minstret & 0xFFFFFFFFu);
     case CSR_MINSTRETH: return (uint32_t)(csr->minstret >> 32);
+    case CSR_MLOADS:    return (uint32_t)(csr->retired_loads & 0xFFFFFFFFu);
+    case CSR_MLOADSH:   return (uint32_t)(csr->retired_loads >> 32);
+    case CSR_MSTORES:   return (uint32_t)(csr->retired_stores & 0xFFFFFFFFu);
+    case CSR_MSTORESH:  return (uint32_t)(csr->retired_stores >> 32);
     case CSR_MVENDORID:
     case CSR_MARCHID:
     case CSR_MIMPID:

@@ -225,6 +225,18 @@ static inline uint32_t csr_read_mcycleh(void) {
     return v;
 }
 
+/* M5 emulator-maintained read-only counters (see emu/csr.h). */
+#define CSR_MLOADS    0xB04u
+#define CSR_MSTORES   0xB05u
+#define CSR_MLOADSH   0xB84u
+#define CSR_MSTORESH  0xB85u
+
+static inline uint32_t csr_read_u32(uint32_t addr) {
+    uint32_t v;
+    __asm__ volatile("csrr %0, %1" : "=r"(v) : "i"(addr));
+    return v;
+}
+
 static inline uint32_t csr_read_minstret(void) {
     uint32_t v;
     __asm__ volatile("csrr %0, minstret" : "=r"(v));

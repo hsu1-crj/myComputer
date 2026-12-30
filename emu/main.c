@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "bus.h"
+#include "cache.h"
 #include "cpu.h"
 #include "dev_sdl.h"
 #include "loader.h"
@@ -33,7 +34,21 @@ static void print_usage(FILE *out, const char *prog) {
             "  --dump-fb <path>          Write PPM (P6) snapshot on framebuffer present\n"
             "  --dump-fb-seq <prefix>    Write <prefix>_NNN.ppm on each framebuffer present\n"
             "  --inject-keys <k1,k2,...> Scripted key sequence injected on framebuffer presents\n"
-            "  --stats                   Print wall time, instret, and MIPS to stderr on exit\n"
+            "  --cpi-model               M5 in-order scalar core cycle model: mcycle\n"
+            "                            accumulates estimated cycles (ALU 1, mul 3,\n"
+            "                            div 32, CSR 2, load/store 1 + miss penalty,\n"
+            "                            taken branch/jal/jalr +3). Default: off\n"
+            "                            (legacy mcycle == minstret)\n"
+            "  --custom-ext              Enable M5 custom-0 INT8 dot-product extension\n"
+            "                            (vdot4/vdot4a, opcode 0x0B). Default: off\n"
+            "                            (executing the encoding raises an illegal-\n"
+            "                            instruction exception, mcause=2)\n"
+            "  --dcache <cap>,<line>,<ways>\n"
+            "                            M5-A2 L1 data-cache timing model, e.g.\n"
+            "                            --dcache 8k,64,4 (4/8/16k, 32/64B, 1/2/4-way,\n"
+            "                            write-back LRU/PLRU). Default: off (no penalty)\n"
+            "  --stats                   Print wall time, instret, cycle, load/store\n"
+            "                            counts, and MIPS to stderr on exit\n"
             "  -h, --help                Show this help message and exit\n",
             prog);
 }
@@ -78,6 +93,12 @@ int main(int argc, char **argv) {
     bool itrace = false;
     bool dump_regs = false;
     bool show_stats = false;
+    bool cpi_model = false;
+    bool custom_ext = false;
+    bool dcache_on = false;
+    uint32_t dcache_cap = 0u;
+    uint32_t dcache_line = 0u;
+    uint32_t dcache_ways = 0u;
     uint64_t max_insts = 0u;
     bool has_max_insts = false;
     uint64_t mtime_div = 1u;
@@ -126,6 +147,14 @@ int main(int argc, char **argv) {
             }
             if (strcmp(arg, "--stats") == 0) {
                 show_stats = true;
+                continue;
+            }
+            if (strcmp(arg, "--cpi-model") == 0) {
+                cpi_model = true;
+                continue;
+            }
+            if (strcmp(arg, "--custom-ext") == 0) {
+                custom_ext = true;
                 continue;
             }
             if (match_opt_value(argc, argv, &i, "-r", &opt_val, &missing_arg)) {
@@ -177,6 +206,54 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 dev_cfg.dump_fb_path = opt_val;
+                continue;
+            }
+            if (match_opt_value(argc, argv, &i, "--dcache", &opt_val, &missing_arg)) {
+                if (missing_arg || opt_val[0] == '\0') {
+                    fprintf(stderr,
+                            "[emu] ERROR: --dcache requires cap,line,ways "
+                            "(e.g. --dcache 8k,64,4)\n");
+                    print_usage(stderr, prog);
+                    free(romfs_specs);
+                    return 2;
+                }
+                {
+                    char cap_buf[16] = {0};
+                    unsigned line_v = 0u;
+                    unsigned ways_v = 0u;
+                    if (sscanf(opt_val, "%15[^,],%u,%u", cap_buf, &line_v,
+                               &ways_v) != 3) {
+                        fprintf(stderr,
+                                "[emu] ERROR: bad --dcache spec '%s' "
+                                "(expected cap,line,ways)\n", opt_val);
+                        print_usage(stderr, prog);
+                        free(romfs_specs);
+                        return 2;
+                    }
+                    size_t clen = strlen(cap_buf);
+                    uint64_t cap_v = 0u;
+                    if (clen > 0u &&
+                        (cap_buf[clen - 1u] == 'k' || cap_buf[clen - 1u] == 'K')) {
+                        cap_buf[clen - 1u] = '\0';
+                        cap_v = strtoull(cap_buf, NULL, 10) * 1024u;
+                    } else {
+                        cap_v = strtoull(cap_buf, NULL, 10);
+                    }
+                    if ((cap_v != 4096u && cap_v != 8192u && cap_v != 16384u) ||
+                        (line_v != 32u && line_v != 64u) ||
+                        (ways_v != 1u && ways_v != 2u && ways_v != 4u)) {
+                        fprintf(stderr,
+                                "[emu] ERROR: --dcache values out of range in '%s' "
+                                "(cap 4k/8k/16k, line 32/64, ways 1/2/4)\n", opt_val);
+                        print_usage(stderr, prog);
+                        free(romfs_specs);
+                        return 2;
+                    }
+                    dcache_on = true;
+                    dcache_cap = (uint32_t)cap_v;
+                    dcache_line = line_v;
+                    dcache_ways = ways_v;
+                }
                 continue;
             }
             if (match_opt_value(argc, argv, &i, "--dump-fb-seq", &opt_val, &missing_arg)) {
@@ -252,8 +329,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    DCache dcache;
+    DCache *dcache_ptr = NULL;
+    if (dcache_on) {
+        if (!dcache_init(&dcache, dcache_cap, dcache_line, dcache_ways)) {
+            fprintf(stderr, "[emu] ERROR: failed to initialize D-Cache model\n");
+            bus_destroy(&bus);
+            dev_sdl_destroy(dev);
+            return 1;
+        }
+        dcache_ptr = &dcache;
+    }
+
     Cpu cpu;
     cpu_init(&cpu, entry_pc, itrace);
+    cpu_set_features(&cpu, cpi_model, custom_ext);
+    cpu_set_dcache(&cpu, dcache_ptr);
 
     uint64_t t_start_us = dev_sdl_time_us(dev);
     cpu_run(&cpu, &bus, has_max_insts ? max_insts : 0u);
@@ -278,12 +369,21 @@ int main(int argc, char **argv) {
         double wall_ms = (double)elapsed_us / 1000.0;
         double mips = (elapsed_us > 0u) ? ((double)cpu.instret / (double)elapsed_us) : 0.0;
         fprintf(stderr,
-                "[emu] stats: instret=%" PRIu64 " wall_us=%" PRIu64
-                " (%.3f ms) MIPS=%.2f presents=%" PRIu64 "\n",
-                cpu.instret, elapsed_us, wall_ms, mips,
+                "[emu] stats: instret=%" PRIu64 " cycle=%" PRIu64
+                " loads=%" PRIu64 " stores=%" PRIu64
+                " wall_us=%" PRIu64 " (%.3f ms) MIPS=%.2f presents=%" PRIu64 "\n",
+                cpu.instret, cpu.csr.mcycle,
+                cpu.csr.retired_loads, cpu.csr.retired_stores,
+                elapsed_us, wall_ms, mips,
                 dev_sdl_present_count(dev));
+        if (dcache_ptr != NULL) {
+            dcache_print_stats(dcache_ptr, stderr);
+        }
     }
 
+    if (dcache_ptr != NULL) {
+        dcache_destroy(dcache_ptr);
+    }
     int exit_code = cpu.exit_code;
     bus_destroy(&bus);
     dev_sdl_destroy(dev);

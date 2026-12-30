@@ -14,13 +14,15 @@ BUILD_DIR     := build
 COMMON_HDRS   := $(sort $(wildcard common/*.h))
 
 EMU_BIN       := $(BUILD_DIR)/mycomputer
-EMU_SRCS      := emu/bus.c emu/clint.c emu/cpu.c emu/csr.c emu/dev_sdl.c emu/loader.c emu/main.c emu/stats.c
-EMU_HDRS      := emu/bus.h emu/clint.h emu/cpu.h emu/csr.h emu/dev_sdl.h emu/loader.h emu/stats.h
+EMU_SRCS      := emu/bus.c emu/cache.c emu/clint.c emu/cpu.c emu/csr.c emu/dev_sdl.c emu/loader.c emu/main.c emu/stats.c
+EMU_HDRS      := emu/bus.h emu/cache.h emu/clint.h emu/cpu.h emu/csr.h emu/dev_sdl.h emu/loader.h emu/stats.h
 
 SLIDES_ELF      := $(BUILD_DIR)/slides.elf
 SLIDES_OBJS     = $(USER_COMMON_OBJS) $(BUILD_DIR)/slides_qoi.o $(BUILD_DIR)/slides_main.o
 INFER_ELF       := $(BUILD_DIR)/infer.elf
 INFER_OBJS      = $(USER_COMMON_OBJS) $(BUILD_DIR)/infer_cnn.o $(BUILD_DIR)/infer_main.o
+INFER_BENCH_ELF := $(BUILD_DIR)/m5_infer_bench.elf
+INFER_BENCH_OBJS = $(USER_COMMON_OBJS) $(BUILD_DIR)/infer_cnn.o $(BUILD_DIR)/infer_bench_main.o
 M4_ASSETS       := $(BUILD_DIR)/slides.pack $(BUILD_DIR)/model.bin $(BUILD_DIR)/mnist_samples.bin
 M4_ELFS         := $(SLIDES_ELF) $(INFER_ELF)
 
@@ -63,6 +65,19 @@ M2_DEMO_OBJS    := $(M2_COMMON_OBJS) $(BUILD_DIR)/m2_demo.o
 M2_BENCH_OBJS   := $(M2_COMMON_OBJS) $(BUILD_DIR)/m2_bench.o
 M2_ELFS         := $(M2_DEMO_ELF) $(M2_BENCH_ELF)
 
+M5BENCH_ELF     := $(BUILD_DIR)/m5bench.elf
+M5BENCH_OBJS    := $(BUILD_DIR)/start_kernel.o \
+                   $(BUILD_DIR)/string.o \
+                   $(BUILD_DIR)/printf.o \
+                   $(BUILD_DIR)/putchar_uart.o \
+                   $(BUILD_DIR)/m5bench_main.o
+
+# Per-kernel variants for M5-A2: each runs exactly one GEMM config so the
+# emulator's per-process D-Cache stats describe that kernel alone
+# (build rules further down).
+M5BENCH_CFGS   := naive tile pack vdot4a
+M5BENCH_SINGLE := $(foreach c,$(M5BENCH_CFGS),$(BUILD_DIR)/m5bench_$(c).elf)
+
 KERNEL_ELF      := $(BUILD_DIR)/kernel.elf
 KERNEL_HDRS     := guest/os/kernel.h guest/common/libc.h guest/common/gfx.h $(COMMON_HDRS)
 KERNEL_OBJS     := $(BUILD_DIR)/start_kernel.o \
@@ -86,9 +101,9 @@ USER_COMMON_OBJS := $(BUILD_DIR)/crt0_user.o \
 FAULT_DEMO_OBJS := $(USER_COMMON_OBJS) $(BUILD_DIR)/fault_demo.o
 M3_ELFS         := $(KERNEL_ELF) $(FAULT_DEMO_ELF)
 
-.PHONY: all dump check-headers check-m0 check-m1 check-m2 run-m2 bench-m2 check-m3 run-m3 check-m4 run-m4 demo-m4 test clean FORCE
+.PHONY: all dump check-headers check-m0 check-m1 check-m2 run-m2 bench-m2 check-m3 run-m3 check-m4 run-m4 demo-m4 check-m5 bench-m5-a1 check-m5-bench bench-m5-a2 test clean FORCE
 
-all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF) $(M2_ELFS) $(M3_ELFS) $(M4_ELFS)
+all: $(EMU_BIN) $(M0_ELFS) $(M1_DEMO_ELF) $(M2_ELFS) $(M3_ELFS) $(M4_ELFS) $(INFER_BENCH_ELF) $(M5BENCH_ELF) $(M5BENCH_SINGLE)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -139,6 +154,9 @@ $(BUILD_DIR)/m2_demo.o: guest/isa-tests/m2_demo.c guest/common/libc.h guest/comm
 $(BUILD_DIR)/m2_bench.o: guest/isa-tests/m2_bench.c guest/common/libc.h guest/common/gfx.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
+$(BUILD_DIR)/m5bench_main.o: guest/apps/m5bench/main.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
 $(BUILD_DIR)/m1_demo.o: guest/isa-tests/m1_demo.c guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
@@ -178,6 +196,23 @@ $(M2_DEMO_ELF): $(M2_DEMO_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(B
 $(M2_BENCH_ELF): $(M2_BENCH_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M2_BENCH_OBJS) -o $@
 
+$(M5BENCH_ELF): $(M5BENCH_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M5BENCH_OBJS) -o $@
+
+# Single-config variants: -DM5BENCH_ONLY='"<cfg>"' picks one GEMM kernel.
+M5BENCH_LINK_COMMON := $(BUILD_DIR)/start_kernel.o $(BUILD_DIR)/string.o \
+                       $(BUILD_DIR)/printf.o $(BUILD_DIR)/putchar_uart.o
+
+# Static pattern rule: link each per-cfg ELF from its own _main.o.
+$(M5BENCH_SINGLE): $(BUILD_DIR)/m5bench_%.elf: $(BUILD_DIR)/m5bench_%_main.o \
+                   guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(M5BENCH_LINK_COMMON) $< -o $@
+
+$(BUILD_DIR)/m5bench_%_main.o: guest/apps/m5bench/main.c \
+                               guest/common/libc.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common \
+	    -DM5BENCH_ONLY='"$*"' -c $< -o $@
+
 $(KERNEL_ELF): $(KERNEL_OBJS) guest/common/link_kernel.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_KERN) $(KERNEL_OBJS) -o $@
 
@@ -199,8 +234,14 @@ $(BUILD_DIR)/infer_cnn.o: guest/apps/infer/cnn.c guest/apps/infer/cnn.h common/m
 $(BUILD_DIR)/infer_main.o: guest/apps/infer/main.c guest/apps/infer/cnn.h common/model_bin.h guest/common/libc.h guest/common/gfx.h guest/common/syscall.h $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
 
+$(BUILD_DIR)/infer_bench_main.o: guest/apps/infer/bench_main.c guest/apps/infer/cnn.h common/model_bin.h common/syscall_nums.h guest/common/libc.h guest/common/syscall.h $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) -std=c11 -Werror -Iguest/common -c $< -o $@
+
 $(INFER_ELF): $(INFER_OBJS) guest/common/link_user.ld $(COMMON_HDRS) | $(BUILD_DIR)
 	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_USER) $(INFER_OBJS) -o $@
+
+$(INFER_BENCH_ELF): $(INFER_BENCH_OBJS) guest/common/link_user.ld $(COMMON_HDRS) | $(BUILD_DIR)
+	$(GUEST_CC) $(CFLAGS_GUEST) $(LDFLAGS_USER) $(INFER_BENCH_OBJS) -o $@
 
 # M4 PC-side assets (slides.pack / model.bin / mnist_samples.bin) via uv + Python 3.12.
 $(M4_ASSETS): tools/pack_slides.py tools/export_model.py tools/ref_infer.py tools/pyproject.toml
@@ -304,6 +345,19 @@ run-m3: $(EMU_BIN) $(M3_ELFS)
 check-m4: $(EMU_BIN) $(M3_ELFS) $(M4_ELFS) $(M4_ASSETS)
 	./scripts/regress/run_m4.sh
 
+# M5: in-order scalar core cycle model + custom-0 INT8 dot-product extension.
+check-m5: $(EMU_BIN) $(M2_BENCH_ELF)
+	./scripts/regress/run_m5.sh
+
+# M5-A1: vdot4/vdot4a vs optimized software baseline, end-to-end on the
+# M4 Tiny CNN (bit-exact self-check + instret/cycle collection + report).
+bench-m5-a1 check-m5-bench: $(EMU_BIN) $(INFER_BENCH_ELF) $(KERNEL_ELF) $(INFER_ELF) $(M4_ASSETS)
+	./scripts/regress/run_m5_bench.sh
+
+# M5-A2: L1 D-Cache model sweep over the Conv2 GEMM bench (m5bench).
+bench-m5-a2: $(EMU_BIN) $(M5BENCH_ELF) $(M5BENCH_SINGLE)
+	./scripts/regress/run_m5_cache.sh
+
 run-m4: $(EMU_BIN) $(KERNEL_ELF) $(M4_ELFS) $(M4_ASSETS)
 	./$(EMU_BIN) -r $(SLIDES_ELF) -r $(INFER_ELF) -r $(BUILD_DIR)/slides.pack \
 	             -r $(BUILD_DIR)/model.bin -r $(BUILD_DIR)/mnist_samples.bin $(KERNEL_ELF)
@@ -312,7 +366,7 @@ demo-m4: run-m4
 
 FORCE:
 
-test: check-m0 check-m1 check-m2 check-m3 check-m4
+test: check-m0 check-m1 check-m2 check-m3 check-m4 check-m5
 
 clean:
 	rm -rf $(BUILD_DIR)

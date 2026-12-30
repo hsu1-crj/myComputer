@@ -159,8 +159,10 @@ typedef struct {
 | `0x342` | `mcause` | M R/W | 异常/中断原因码（最高位 `1` 为中断、`0` 为异常） |
 | `0x343` | `mtval` | M R/W | 故障虚拟/物理地址（Access/Misaligned）或非法指令机器码 |
 | `0x344` | `mip` | M RO | 至少反映 `MTIP`(bit 7，由 CLINT 实时驱动) |
-| `0xB00` / `0xB80` | `mcycle` / `mcycleh` | M R/W | 64 位估算周期计数器（M5 周期模型前等于 `minstret`） |
+| `0xB00` / `0xB80` | `mcycle` / `mcycleh` | M R/W | 64 位估算周期计数器。默认（未开 `--cpi-model`）每条退休指令 +1（等于 `minstret`，M1-M4 口径）；开启 `--cpi-model` 后按 M5 顺序核周期模型累加（ALU 1、mul 3、div 32、CSR 2、load/store 1+缺失惩罚（Wave 2 前默认 0）、taken 分支 / `jal` / `jalr` +3） |
 | `0xB02` / `0xB82` | `minstret` / `minstreth` | M R/W | 64 位退休指令计数器 |
+| `0xB04` / `0xB84` | `mloads` / `mloadsh` | M RO | 64 位退休 load 计数（M5，模拟器维护，`SYS_GET_PERF` 与 `--stats` 同源） |
+| `0xB05` / `0xB85` | `mstores` / `mstoresh` | M RO | 64 位退休 store 计数（M5，同上） |
 | `0xF14` | `mhartid` | M RO | 硬件线程号，固定返回 `0`（写入抛 Illegal Instruction） |
 
 > **注**：关于 `rv32mi-p-*` 测试：官方原版 `p` 宏会初始化 `medeleg`/`satp`/`pmp*`，与 `rv32mi-p-illegal` 对未实现 CSR 抛异常的要求冲突。M3 为 `rv32mi-p-{illegal,mcsr,ma_addr,scall,sbreak}` 提供精简版 `riscv_test.h`（保留 `mtvec`/`mret`/`tohost` 陷阱流，仅移除无 S 态/无 PMP 的启动配置）。
@@ -177,4 +179,5 @@ typedef struct {
 | `vdot4a` | `0x0B` | `0x1` | `0x00` | 3 (`rs1, rs2, rd`) | `rd = rd + Σ_{k=0..3} (int32_t)(int8_t)(rs1 >> 8k) * (int32_t)(int8_t)(rs2 >> 8k)` |
 
 - 当 `rd == x0` 时结果照常丢弃（遵循 RISC-V `x0` 恒零规则）。
-- 仅在 M5 开启自定义扩展开关时启用，默认关闭时执行上述编码应抛出 Illegal Instruction 异常（`mcause = 2`）。
+- 仅在模拟器传入 CLI 开关 `--custom-ext` 时启用；默认关闭时执行上述编码抛出 Illegal Instruction 异常（`mcause = 2`，`mtval` = 指令机器码）。
+- 周期成本：`vdot4` / `vdot4a` 按 1 周期（ALU 级）计入 `--cpi-model` 模型的 `mcycle`。

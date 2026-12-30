@@ -76,6 +76,18 @@ static void read_minstret_u64(uint32_t *out_lo, uint32_t *out_hi) {
     *out_hi = h1;
 }
 
+static void read_mcount_u64(uint32_t lo_csr, uint32_t hi_csr,
+                            uint32_t *out_lo, uint32_t *out_hi) {
+    uint32_t h1, l, h2;
+    do {
+        h1 = csr_read_u32(hi_csr);
+        l = csr_read_u32(lo_csr);
+        h2 = csr_read_u32(hi_csr);
+    } while (h1 != h2);
+    *out_lo = l;
+    *out_hi = h1;
+}
+
 static void read_mcycle_u64(uint32_t *out_lo, uint32_t *out_hi) {
     uint32_t h1, l, h2;
     do {
@@ -150,17 +162,24 @@ int32_t syscall_dispatch(TrapFrame *tf) {
 
     case SYS_GET_PERF: {
         uint32_t out = tf->a0;
-        if (check_user_rw(out, 16u, 4u) != SYS_OK) {
+        if (check_user_rw(out, 32u, 4u) != SYS_OK) {
             return -EFAULT;
         }
         uint32_t inst_lo, inst_hi, cyc_lo, cyc_hi;
+        uint32_t ld_lo, ld_hi, st_lo, st_hi;
         read_minstret_u64(&inst_lo, &inst_hi);
         read_mcycle_u64(&cyc_lo, &cyc_hi);
+        read_mcount_u64(CSR_MLOADS, CSR_MLOADSH, &ld_lo, &ld_hi);
+        read_mcount_u64(CSR_MSTORES, CSR_MSTORESH, &st_lo, &st_hi);
         uint32_t *dst = (uint32_t *)(uintptr_t)out;
         dst[0] = inst_lo;
         dst[1] = inst_hi;
         dst[2] = cyc_lo;
         dst[3] = cyc_hi;
+        dst[4] = ld_lo;
+        dst[5] = ld_hi;
+        dst[6] = st_lo;
+        dst[7] = st_hi;
         return SYS_OK;
     }
 

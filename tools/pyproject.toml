@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Slide packing, Tiny CNN training/quantization, and integer reference inference tools for MyComputer"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "matplotlib",
     "numpy",
     "pillow",
     "pymupdf",
