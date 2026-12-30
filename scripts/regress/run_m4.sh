@@ -285,6 +285,22 @@ else
     record_fail "Framebuffer dumps present (got ${nframes:-0})"
 fi
 
+# M6: per-frame SHA-256 of every framebuffer dump. Frames must exist, hashes
+# must all be computed, and they must not all be identical (proves the key
+# frames actually differ in content).
+frame_hashes="$(sha256sum "${FRAME_PREFIX}"_*.ppm 2>/dev/null | awk '{ print $1 }')" || true
+frame_nhashes="$(printf '%s\n' "$frame_hashes" | grep -c . || true)"
+frame_uniq="$(printf '%s\n' "$frame_hashes" | sort -u | grep -c . || true)"
+if [ "${frame_nhashes:-0}" -eq "${nframes:-0}" ] && \
+   [ "${frame_nhashes:-0}" -ge 6 ] && [ "${frame_uniq:-0}" -ge 2 ]; then
+    record_pass "Framebuffer SHA-256 hashes (${nframes} frames, ${frame_uniq} distinct)"
+    printf '%s\n' "$frame_hashes" | while IFS= read -r h; do
+        echo "[run_m4]   frame sha256: $h"
+    done
+else
+    record_fail "Framebuffer SHA-256 hashes (frames=${nframes:-0} hashes=${frame_nhashes:-0} distinct=${frame_uniq:-0})"
+fi
+
 if grep -Eq "\[kernel\] App 'slides.elf' exited cleanly" "$TMP_DIR/os.out" && \
    grep -Eq "\[kernel\] App 'infer.elf' exited cleanly" "$TMP_DIR/os.out" && \
    grep -Eq "\[kernel\] Shutdown requested \(timer_ticks=[1-9]" "$TMP_DIR/os.out"; then
