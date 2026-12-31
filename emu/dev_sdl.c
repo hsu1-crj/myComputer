@@ -39,6 +39,13 @@ struct DevSdl {
     uint32_t fifo_head;
     uint32_t fifo_count;
 
+    /* Per-keycode logical down state. Host auto-repeat reaches us as extra
+     * KEYDOWNs (repeat-flagged on some backends, UNMARKED on others, e.g.
+     * Wayland) for a key that is still held. Swallow any DOWN for a key that
+     * is logically down already: one physical press = one guest key event.
+     * Keycodes in use: printable ASCII (0x20..0x7E) and KEY_* (max 0x107). */
+    uint8_t logical_down[0x108];
+
     /* mouse state (filtered to main display 0..FB_WIDTH-1, 0..FB_HEIGHT-1) */
     uint32_t mouse_xy;
     uint32_t mouse_btn;
@@ -246,6 +253,23 @@ uint64_t dev_sdl_time_us(DevSdl *dev) {
 bool dev_sdl_kbd_push(DevSdl *dev, uint32_t event) {
     if (dev == NULL || dev->fifo_count >= KBD_FIFO_CAP) {
         return false;
+    }
+    /* Host auto-repeat reaches the SDL event loop as extra KEYDOWNs (flagged
+     * via ev.key.repeat on some backends, UNMARKED on others, e.g. Wayland)
+     * while the key is still logically down. Swallow any DOWN for a key that
+     * is already down, whatever flag it carries: one physical press = one
+     * guest key event. Keycodes in use: printable ASCII (0x20..0x7E) and
+     * KEY_* (max 0x107). */
+    uint32_t code = event & KEY_CODE_MASK;
+    if (code < sizeof(dev->logical_down)) {
+        if (event & KBD_DOWN_BIT) {
+            if (dev->logical_down[code]) {
+                return true; /* repeat: consumed silently */
+            }
+            dev->logical_down[code] = 1u;
+        } else {
+            dev->logical_down[code] = 0u;
+        }
     }
     uint32_t tail = (dev->fifo_head + dev->fifo_count) % KBD_FIFO_CAP;
     dev->fifo[tail] = event;
@@ -505,6 +529,7 @@ bool dev_sdl_poll_events(DevSdl *dev) {
             }
             /* fall through: ordinary key */
         case SDL_KEYUP: {
+            /* Auto-repeat filtering happens in dev_sdl_kbd_push. */
             uint32_t code = map_key(ev.key.keysym.sym, ev.key.keysym.mod);
             if (code != 0) {
                 uint32_t e = code & KEY_CODE_MASK;
