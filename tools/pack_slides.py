@@ -399,7 +399,7 @@ def build_demo_slides():
 def main():
     ap = argparse.ArgumentParser(description="Pack slides into slides.pack")
     ap.add_argument("inputs", nargs="*", help="PDF or PNG/JPG image files")
-    ap.add_argument("--demo", action="store_true", help="Generate 4 built-in demo slides")
+    ap.add_argument("--demo", action="store_true", help="Generate 6 built-in demo slides")
     ap.add_argument("-o", "--output", required=True, help="Output .pack path")
     args = ap.parse_args()
 

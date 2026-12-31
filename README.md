@@ -186,3 +186,8 @@ make test
 ## 第三方组件
 
 - `third_party/riscv-tests/` 收录了 [`riscv-software-src/riscv-tests`](https://github.com/riscv-software-src/riscv-tests) 的 `rv32ui` / `rv32um` / `rv32mi` 测试子集，遵循其原有 BSD 3-Clause 协议（见 [`third_party/riscv-tests/LICENSE`](third_party/riscv-tests/LICENSE)）。
+- [`common/font8x16.h`](common/font8x16.h) 中的 8×16 ASCII 点阵字模衍生自 Terminus Font 16（Dimitar Toshkov Zhekov），遵循 [SIL Open Font License 1.1](http://scripts.sil.org/OFL)。
+
+## 开源协议
+
+除上述第三方组件外，本项目代码与文档基于 [MIT License](LICENSE) 开源。

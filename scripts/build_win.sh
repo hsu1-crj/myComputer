@@ -113,7 +113,7 @@ Notes
   - The romfs (-r) files shipped in this zip live under build\ next to this
     README; run from the folder that contains them (or give full paths).
   - Keyboard, framebuffer and shutdown behaviour are identical to the Linux
-    build; see docs/m6_windows.md for the full "double-insurance" workflow
+    build; see docs/m6_windows.md for the full cross-platform fallback workflow
     (use this exe when the demo machine cannot run Linux).
 EOF
 

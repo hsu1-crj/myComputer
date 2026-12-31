@@ -186,3 +186,8 @@ Runs 151 regression checks covering header/toolchain sanity, upstream `riscv-tes
 ## Third-Party Notice
 
 - `third_party/riscv-tests/` contains a vendored subset (`rv32ui`, `rv32um`, `rv32mi`) of [`riscv-software-src/riscv-tests`](https://github.com/riscv-software-src/riscv-tests), licensed under the BSD 3-Clause License (see [`third_party/riscv-tests/LICENSE`](third_party/riscv-tests/LICENSE)).
+- The 8×16 ASCII bitmap glyph data in [`common/font8x16.h`](common/font8x16.h) is derived from Terminus Font 16 (Dimitar Toshkov Zhekov), licensed under the [SIL Open Font License 1.1](http://scripts.sil.org/OFL).
+
+## License
+
+Unless otherwise noted in third-party components above, this project is licensed under the [MIT License](LICENSE).
