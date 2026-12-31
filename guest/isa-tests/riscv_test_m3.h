@@ -6,7 +6,7 @@
  * `#include "riscv_test.h"` resolves cleanly without modifying upstream files
  * or M1's zero-CSR `guest/isa-tests/riscv_test.h`.
  *
- * Design (docs/PROJECT_PLAN.md §5 M3 & docs/memory_map.md §7):
+ * Design (docs/memory_map.md §7):
  * - Preserves direct `mtvec` installation (`mtvec_handler` if defined by the
  *   test, otherwise `_m3_default_trap`), `mret` privilege transitions, and
  *   `TESTNUM` (`gp`) pass/fail reporting via `MMIO_HALT` (`0x1000_0004`).

@@ -1,6 +1,6 @@
 # MyComputer 系统调用 ABI 与内核陷阱契约
 
-> 对应计划书版本：v1.3。作为 `common/syscall_nums.h`、`guest/os/trap.S`、`guest/os/syscall.c` 与 `guest/common/crt0_user.S` 的唯一接口规格。
+> 作为 `common/syscall_nums.h`、`guest/os/trap.S`、`guest/os/syscall.c` 与 `guest/common/crt0_user.S` 的唯一接口规格。
 
 ---
 

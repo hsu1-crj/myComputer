@@ -4,7 +4,7 @@
  * Shared by tools/pack_slides.py (generator) and guest/apps/slides/ (player).
  * Pure C11, freestanding-safe, 4-byte aligned throughout (-mstrict-align).
  *
- * Layout (docs/PROJECT_PLAN.md §4.5):
+ * Layout:
  *   [0 .. 19]                  slides_pack_header_t (20 bytes)
  *   [20 .. 20 + 8*N - 1]       slides_pack_entry_t[slide_count] (8 bytes each)
  *   [4-byte aligned payloads]  QOI images for slide 0 .. slide_count-1

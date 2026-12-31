@@ -1,6 +1,6 @@
 # MyComputer 内存映射与硬件规格速查表
 
-> 对应计划书版本：v1.3。随开发阶段同步维护，作为 `common/mmio.h`、`common/romfs.h`、`emu/bus.c` 与 `emu/csr.c` 的唯一规格依据。
+> 随开发阶段同步维护，作为 `common/mmio.h`、`common/romfs.h`、`emu/bus.c` 与 `emu/csr.c` 的唯一规格依据。
 
 ---
 
@@ -76,7 +76,7 @@ uint64_t read_u64_mmio(volatile uint32_t *lo, volatile uint32_t *hi) {
 | `+0x00` | `0x1000_0000` | `UART_TX` | W | 写入低 8 位（`val & 0xFF`），立即输出 1 字节到宿主机 `stdout` 并刷新（遇 `\n` 或立即 flush） | M1 |
 | `+0x04` | `0x1000_0004` | `HALT` | W | 写入任意 32 位值：模拟器优雅停机，退出码取 `val & 0xFF`（测试约定 `0` 为 PASS，非 `0` 为 FAIL） | M1 |
 | `+0x08` | `0x1000_0008` | `HOST_TIME_LO` | R | 宿主机自模拟器启动以来的微秒数低 32 位（基于 `SDL_GetPerformanceCounter()` / `timespec_get`） | M2 |
-| `+0x0C` | `0x1000_000C` | `HOST_TIME_HI` | R | 宿主机微秒数高 32 位（**仅用于 UI 节拍，严禁用于论文性能实验**） | M2 |
+| `+0x0C` | `0x1000_000C` | `HOST_TIME_HI` | R | 宿主机微秒数高 32 位（**仅用于 UI 节拍，不用于性能基准实验**） | M2 |
 | `+0x10` | `0x1000_0010` | `KBD_EVENT` | R | 键盘事件 FIFO 出队（容量建议 64 条）：`0` 表示队列空；非 `0` 时 `bit31 = 1` 按下 / `0` 抬起，`bits[15:0]` 为键码（恒 ≥ 1） | M2 |
 | `+0x14` | `0x1000_0014` | `MOUSE_XY` | R | 当前鼠标在主屏内的坐标：`bits[15:0] = x`（`0..959`），`bits[31:16] = y`（`0..539`） | M4 |
 | `+0x18` | `0x1000_0018` | `MOUSE_BTN` | R | 鼠标按键实时状态：`bit0` 左键、`bit1` 右键、`bit2` 中键（`1` 为按下） | M4 |

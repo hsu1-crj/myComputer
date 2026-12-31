@@ -5,7 +5,7 @@
  * Shared by tools/export_model.py, tools/ref_infer.py, and guest/apps/infer/.
  * Pure C11, freestanding-safe, 4-byte aligned throughout (-mstrict-align).
  *
- * Architecture (docs/PROJECT_PLAN.md §4.6, HWC activation layout):
+ * Architecture (HWC activation layout):
  *   Input  : 28x28x1 int8 (px - 128, zp_in = -128)
  *   Conv1  : 1 -> 16, 3x3, stride=1, pad=1 (zp_in pad), K=9 -> K_pad=12
  *            + fused ReLU + MaxPool2D(2x2) -> 14x14x16
